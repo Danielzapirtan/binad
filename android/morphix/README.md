@@ -7,13 +7,16 @@ the user; it does not upload documents or require storage permissions.
 ## Supported conversion
 
 - Input: PDF, DOCX, DRM-free MOBI/PRC, EPUB, TXT, Markdown, HTML
-- Output: DOCX, EPUB, HTML, Markdown, TXT
+- Output: PDF, DOCX, EPUB, HTML, Markdown, TXT
 - MOBI/PRC text is decoded from PalmDOC compression and packaged as an EPUB.
   Encrypted/DRM-protected books are rejected.
-- PDF files with extractable text can be converted to any supported output.
-  Scanned/image-only PDFs and password-protected PDFs are not supported.
+- PDF files can be converted using selectable text; pages without extractable
+  text are OCR'd on-device with the bundled Latin text-recognition model.
+  Password-protected PDFs are not supported.
 - DOCX paragraphs and heading styles can be converted to any supported output.
 - DOCX export creates a text-only document with paragraph and heading styles.
+- PDF export creates a text-only document with wrapped paragraphs and headings;
+  original images, layout, and formatting are not preserved.
 - Split PDF files using 1-based page ranges, EPUBs using chapter ranges in
   reading order, or DOCX, TXT, Markdown and HTML at top-level headings.
   Selected parts are saved together in one ZIP. MOBI/PRC splitting is not

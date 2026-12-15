@@ -2,8 +2,13 @@ package com.monad.morphix;
 
 import com.tom_roush.pdfbox.pdmodel.PDDocument;
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException;
-import com.tom_roush.pdfbox.text.PDFTextStripper;
 
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.pdf.PdfDocument;
+import android.text.Layout;
+import android.text.StaticLayout;
+import android.text.TextPaint;
 import android.util.Xml;
 
 import java.io.ByteArrayOutputStream;
@@ -55,6 +60,9 @@ final class DocumentConverter {
 
         if (blocks == null) blocks = parseBlocks(text);
         switch (target) {
+            case "pdf":
+                writePdf(blocks, output);
+                break;
             case "epub":
                 writeEpub(blocks, title, output);
                 break;
@@ -88,6 +96,7 @@ final class DocumentConverter {
 
     static String mimeType(String format) {
         switch (format) {
+            case "pdf": return "application/pdf";
             case "epub": return "application/epub+zip";
             case "html": return "text/html";
             case "md": return "text/markdown";
@@ -265,18 +274,7 @@ final class DocumentConverter {
     }
 
     private static String readPdf(byte[] bytes) throws IOException {
-        try (PDDocument document = PDDocument.load(new java.io.ByteArrayInputStream(bytes))) {
-            PDFTextStripper stripper = new PDFTextStripper();
-            stripper.setSortByPosition(true);
-            stripper.setPageEnd("\n\n");
-            String text = stripper.getText(document).trim();
-            if (text.isEmpty()) {
-                throw new IOException("No extractable text found. Scanned/image-only PDFs require OCR, which is not supported yet.");
-            }
-            return text;
-        } catch (InvalidPasswordException error) {
-            throw new IOException("Password-protected PDFs cannot be converted.", error);
-        }
+        return PdfOcrReader.read(bytes);
     }
 
     private static List<Block> readDocx(byte[] bytes) throws IOException {
@@ -476,6 +474,113 @@ final class DocumentConverter {
             else result.append(block.text).append("\n\n");
         }
         return result.length() == 0 ? "(empty document)\n" : result.toString().trim() + "\n";
+    }
+
+    private static void writePdf(List<Block> blocks, OutputStream output) throws IOException {
+        PdfDocument document = new PdfDocument();
+        PdfPageWriter writer = new PdfPageWriter(document);
+        try {
+            writer.write(blocks);
+            document.writeTo(output);
+        } finally {
+            document.close();
+        }
+    }
+
+    private static final class PdfPageWriter {
+        private static final int PAGE_WIDTH = 612;
+        private static final int PAGE_HEIGHT = 792;
+        private static final int MARGIN = 58;
+        private static final int CONTENT_WIDTH = PAGE_WIDTH - MARGIN * 2;
+        private static final int CONTENT_BOTTOM = PAGE_HEIGHT - MARGIN;
+
+        private final PdfDocument document;
+        private PdfDocument.Page page;
+        private android.graphics.Canvas canvas;
+        private int y;
+        private int pageNumber;
+
+        PdfPageWriter(PdfDocument document) {
+            this.document = document;
+        }
+
+        void write(List<Block> blocks) {
+            startPage();
+            List<Block> content = blocks.isEmpty()
+                    ? java.util.Collections.singletonList(new Block(0, "(empty document)"))
+                    : blocks;
+            for (Block block : content) {
+                boolean heading = block.level > 0;
+                TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+                paint.setColor(android.graphics.Color.BLACK);
+                paint.setTypeface(heading
+                        ? Typeface.create("sans-serif", Typeface.BOLD)
+                        : Typeface.create("sans-serif", Typeface.NORMAL));
+                paint.setTextSize(textSize(block.level));
+                StaticLayout layout = StaticLayout.Builder
+                        .obtain(block.text, 0, block.text.length(), paint, CONTENT_WIDTH)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setIncludePad(false)
+                        .build();
+
+                int before = heading ? headingSpace(block.level) : 0;
+                int firstLineHeight = layout.getLineBottom(0) - layout.getLineTop(0);
+                if (y + before + firstLineHeight > CONTENT_BOTTOM && y > MARGIN) {
+                    finishPage();
+                    startPage();
+                }
+                y += before;
+                for (int line = 0; line < layout.getLineCount(); line++) {
+                    int top = layout.getLineTop(line);
+                    int bottom = layout.getLineBottom(line);
+                    int lineHeight = Math.max(1, bottom - top);
+                    if (y + lineHeight > CONTENT_BOTTOM) {
+                        finishPage();
+                        startPage();
+                    }
+                    canvas.save();
+                    canvas.translate(MARGIN, y - top);
+                    canvas.clipRect(0, top, CONTENT_WIDTH, bottom);
+                    layout.draw(canvas);
+                    canvas.restore();
+                    y += lineHeight;
+                }
+                y += heading ? 6 : 8;
+            }
+            finishPage();
+        }
+
+        private void startPage() {
+            PdfDocument.PageInfo info = new PdfDocument.PageInfo.Builder(
+                    PAGE_WIDTH, PAGE_HEIGHT, ++pageNumber).create();
+            page = document.startPage(info);
+            canvas = page.getCanvas();
+            y = MARGIN;
+        }
+
+        private void finishPage() {
+            if (page != null) {
+                document.finishPage(page);
+                page = null;
+                canvas = null;
+            }
+        }
+
+        private static float textSize(int level) {
+            switch (level) {
+                case 1: return 22;
+                case 2: return 18;
+                case 3: return 16;
+                case 4: return 14;
+                case 5:
+                case 6: return 13;
+                default: return 12;
+            }
+        }
+
+        private static int headingSpace(int level) {
+            return level == 1 ? 16 : level == 2 ? 12 : 8;
+        }
     }
 
     private static String renderMarkdown(List<Block> blocks) {

@@ -112,7 +112,7 @@ public final class MainActivity extends Activity {
         targetSpinner = new Spinner(this);
         ArrayAdapter<String> formats = new ArrayAdapter<>(
                 this, android.R.layout.simple_spinner_item,
-                new String[]{"EPUB", "HTML", "Markdown", "Plain text", "DOCX"});
+                new String[]{"EPUB", "HTML", "Markdown", "Plain text", "DOCX", "PDF"});
         formats.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         targetSpinner.setAdapter(formats);
         page.addView(targetSpinner);
@@ -127,7 +127,7 @@ public final class MainActivity extends Activity {
         addSpaced(page, statusLabel, 8);
 
         TextView supported = new TextView(this);
-        supported.setText("Input: PDF, DOCX, MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: DOCX, EPUB, HTML, Markdown and TXT. Scanned PDFs require OCR.");
+        supported.setText("Input: PDF, DOCX, MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: PDF, DOCX, EPUB, HTML, Markdown and TXT. Scanned PDF pages are OCR'd locally.");
         supported.setTextSize(13);
         addSpaced(page, supported, 24);
 
@@ -161,11 +161,11 @@ public final class MainActivity extends Activity {
 
         boolean splitting = actionSpinner.getSelectedItemPosition() == 1;
         if (splitting && !DocumentConverter.supportsSplitting(sourceName)) {
-            statusLabel.setText("Splitting is supported for PDF, DOCX, TXT, Markdown and HTML.");
+            statusLabel.setText("Splitting is supported for PDF, EPUB, DOCX, TXT, Markdown and HTML.");
             return;
         }
         if (splitting && rangesInput.getText().toString().trim().isEmpty()) {
-            statusLabel.setText("Enter page or section ranges first.");
+            statusLabel.setText("Enter page, chapter, or section ranges first.");
             return;
         }
         String format = splitting ? "zip" : selectedFormat();
@@ -237,6 +237,7 @@ public final class MainActivity extends Activity {
             case 2: return "md";
             case 3: return "txt";
             case 4: return "docx";
+            case 5: return "pdf";
             default: return "epub";
         }
     }
