@@ -66,6 +66,9 @@ final class DocumentConverter {
             case "txt":
                 output.write(renderText(blocks).getBytes(StandardCharsets.UTF_8));
                 break;
+            case "docx":
+                writeDocx(blocks, output);
+                break;
             default:
                 throw new IOException("Unsupported output format: ." + target);
         }
@@ -80,6 +83,7 @@ final class DocumentConverter {
             case "epub": return "application/epub+zip";
             case "html": return "text/html";
             case "md": return "text/markdown";
+            case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
             default: return "text/plain";
         }
     }
@@ -331,6 +335,67 @@ final class DocumentConverter {
             else result.append("<p>").append(escapeHtml(block.text)).append("</p>");
         }
         return result.append("</body></html>").toString();
+    }
+
+    private static void writeDocx(List<Block> blocks, OutputStream output) throws IOException {
+        ZipOutputStream zip = new ZipOutputStream(output, StandardCharsets.UTF_8);
+        put(zip, "[Content_Types].xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                        + "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                        + "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                        + "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+                        + "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>"
+                        + "</Types>");
+        put(zip, "_rels/.rels",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                        + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+                        + "</Relationships>");
+        put(zip, "word/_rels/document.xml.rels",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                        + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+                        + "</Relationships>");
+        put(zip, "word/styles.xml", renderDocxStyles());
+        put(zip, "word/document.xml", renderDocxDocument(blocks));
+        zip.finish();
+        zip.flush();
+    }
+
+    private static String renderDocxDocument(List<Block> blocks) {
+        StringBuilder xml = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+                .append("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>");
+        for (Block block : blocks) {
+            xml.append("<w:p>");
+            if (block.level > 0) {
+                xml.append("<w:pPr><w:pStyle w:val=\"Heading").append(block.level)
+                        .append("\"/></w:pPr>");
+            }
+            xml.append("<w:r><w:t xml:space=\"preserve\">")
+                    .append(escapeXml(block.text)).append("</w:t></w:r></w:p>");
+        }
+        return xml.append("<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/>")
+                .append("<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" ")
+                .append("w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr>")
+                .append("</w:body></w:document>").toString();
+    }
+
+    private static String renderDocxStyles() {
+        StringBuilder xml = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+                .append("<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">")
+                .append("<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">")
+                .append("<w:name w:val=\"Normal\"/></w:style>");
+        for (int level = 1; level <= 6; level++) {
+            int size = Math.max(22, 32 - (level - 1) * 2);
+            xml.append("<w:style w:type=\"paragraph\" w:styleId=\"Heading").append(level).append("\">")
+                    .append("<w:name w:val=\"heading ").append(level).append("\"/>")
+                    .append("<w:basedOn w:val=\"Normal\"/><w:next w:val=\"Normal\"/><w:qFormat/>")
+                    .append("<w:pPr><w:keepNext/><w:spacing w:before=\"240\" w:after=\"120\"/></w:pPr>")
+                    .append("<w:rPr><w:b/><w:sz w:val=\"").append(size).append("\"/></w:rPr>")
+                    .append("</w:style>");
+        }
+        return xml.append("</w:styles>").toString();
     }
 
     private static void writeEpub(List<Block> blocks, String title, OutputStream output) throws IOException {

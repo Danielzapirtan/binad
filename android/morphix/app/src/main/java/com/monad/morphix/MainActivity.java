@@ -73,7 +73,7 @@ public final class MainActivity extends Activity {
         targetSpinner = new Spinner(this);
         ArrayAdapter<String> formats = new ArrayAdapter<>(
                 this, android.R.layout.simple_spinner_item,
-                new String[]{"EPUB", "HTML", "Markdown", "Plain text"});
+                new String[]{"EPUB", "HTML", "Markdown", "Plain text", "DOCX"});
         formats.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         targetSpinner.setAdapter(formats);
         page.addView(targetSpinner);
@@ -88,7 +88,7 @@ public final class MainActivity extends Activity {
         addSpaced(page, statusLabel, 8);
 
         TextView supported = new TextView(this);
-        supported.setText("Supported input: PDF, DOCX, MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: EPUB, HTML, Markdown and TXT. Scanned PDFs require OCR and are not supported yet.");
+        supported.setText("Supported input: PDF, DOCX, MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: DOCX, EPUB, HTML, Markdown and TXT. Scanned PDFs require OCR and are not supported yet.");
         supported.setTextSize(13);
         addSpaced(page, supported, 24);
 
@@ -168,6 +168,7 @@ public final class MainActivity extends Activity {
             case 1: return "html";
             case 2: return "md";
             case 3: return "txt";
+            case 4: return "docx";
             default: return "epub";
         }
     }
