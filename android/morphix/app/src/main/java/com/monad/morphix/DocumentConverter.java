@@ -1,0 +1,279 @@
+package com.monad.morphix;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+
+final class DocumentConverter {
+    private static final int MAX_INPUT_BYTES = 150 * 1024 * 1024;
+    private static final int MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
+
+    private DocumentConverter() {}
+
+    static void convert(InputStream input, String inputName, String target, OutputStream output) throws IOException {
+        String extension = extension(inputName);
+        byte[] source = readLimited(input, MAX_INPUT_BYTES);
+        String title = baseName(inputName);
+        String text;
+        if (extension.equals("mobi") || extension.equals("prc")) {
+            MobiReader.Result book = MobiReader.read(source);
+            text = book.text;
+            if (!book.title.isEmpty()) title = book.title;
+        } else if (extension.equals("epub")) {
+            text = readEpub(source);
+        } else if (extension.equals("txt") || extension.equals("md") || extension.equals("markdown")) {
+            text = new String(source, StandardCharsets.UTF_8);
+        } else if (extension.equals("html") || extension.equals("htm")) {
+            text = htmlToText(new String(source, StandardCharsets.UTF_8));
+        } else {
+            throw new IOException("Unsupported input format: ." + extension);
+        }
+
+        List<Block> blocks = parseBlocks(text);
+        switch (target) {
+            case "epub":
+                writeEpub(blocks, title, output);
+                break;
+            case "html":
+                output.write(renderHtml(blocks, title).getBytes(StandardCharsets.UTF_8));
+                break;
+            case "md":
+                output.write(renderMarkdown(blocks).getBytes(StandardCharsets.UTF_8));
+                break;
+            case "txt":
+                output.write(renderText(blocks).getBytes(StandardCharsets.UTF_8));
+                break;
+            default:
+                throw new IOException("Unsupported output format: ." + target);
+        }
+    }
+
+    static String outputName(String source, String target) {
+        return baseName(source) + "." + target;
+    }
+
+    static String mimeType(String format) {
+        switch (format) {
+            case "epub": return "application/epub+zip";
+            case "html": return "text/html";
+            case "md": return "text/markdown";
+            default: return "text/plain";
+        }
+    }
+
+    private static String extension(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot < 0 ? "" : name.substring(dot + 1).toLowerCase(Locale.ROOT);
+    }
+
+    private static String baseName(String name) {
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        return stem.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+    }
+
+    private static byte[] readLimited(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[16 * 1024];
+        int total = 0;
+        int count;
+        while ((count = input.read(buffer)) != -1) {
+            total += count;
+            if (total > limit) throw new IOException("Input is larger than the 150 MB limit.");
+            output.write(buffer, 0, count);
+        }
+        return output.toByteArray();
+    }
+
+    private static String readEpub(byte[] bytes) throws IOException {
+        StringBuilder text = new StringBuilder();
+        try (ZipInputStream zip = new ZipInputStream(new java.io.ByteArrayInputStream(bytes))) {
+            ZipEntry entry;
+            int total = 0;
+            while ((entry = zip.getNextEntry()) != null) {
+                String name = entry.getName().toLowerCase(Locale.ROOT);
+                if (!entry.isDirectory() && (name.endsWith(".xhtml") || name.endsWith(".html") || name.endsWith(".htm"))) {
+                    byte[] content = readLimited(zip, MAX_DECOMPRESSED_BYTES - total);
+                    total += content.length;
+                    text.append(htmlToText(new String(content, StandardCharsets.UTF_8))).append("\n\n");
+                    if (total >= MAX_DECOMPRESSED_BYTES) throw new IOException("EPUB expands beyond the 256 MB limit.");
+                }
+                zip.closeEntry();
+            }
+        } catch (IllegalArgumentException error) {
+            throw new IOException("Invalid EPUB archive.", error);
+        }
+        if (text.length() == 0) throw new IOException("No readable XHTML content was found in the EPUB.");
+        return text.toString();
+    }
+
+    static String htmlToText(String html) {
+        String withBreaks = html.replaceAll("(?is)<(br|/p|/div|/h[1-6]|/li|/tr|/section|/article)\\b[^>]*>", "\n");
+        withBreaks = withBreaks.replaceAll("(?is)<(p|div|h[1-6]|li|tr|section|article)\\b[^>]*>", "\n");
+        String plain = withBreaks.replaceAll("(?is)<script\\b[^>]*>.*?</script>", "")
+                .replaceAll("(?is)<style\\b[^>]*>.*?</style>", "")
+                .replaceAll("(?s)<[^>]*>", "");
+        return decodeEntities(plain).replaceAll("[ \\t\\x0B\\f]+", " ")
+                .replaceAll(" *\\n *", "\n").replaceAll("\\n{3,}", "\n\n").trim();
+    }
+
+    private static String decodeEntities(String text) {
+        return text.replace("&nbsp;", " ").replace("&#160;", " ")
+                .replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+                .replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'");
+    }
+
+    private static List<Block> parseBlocks(String text) {
+        List<Block> blocks = new ArrayList<>();
+        StringBuilder paragraph = new StringBuilder();
+        for (String line : text.replace("\r\n", "\n").replace('\r', '\n').split("\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) {
+                flushParagraph(blocks, paragraph);
+                continue;
+            }
+            int headingLevel = markdownHeadingLevel(trimmed);
+            if (headingLevel > 0) {
+                flushParagraph(blocks, paragraph);
+                blocks.add(new Block(headingLevel, trimmed.substring(headingLevel).trim()));
+            } else {
+                if (paragraph.length() > 0) paragraph.append(' ');
+                paragraph.append(trimmed);
+            }
+        }
+        flushParagraph(blocks, paragraph);
+        return blocks;
+    }
+
+    private static int markdownHeadingLevel(String line) {
+        int count = 0;
+        while (count < line.length() && count < 6 && line.charAt(count) == '#') count++;
+        return count > 0 && count < line.length() && Character.isWhitespace(line.charAt(count)) ? count : 0;
+    }
+
+    private static void flushParagraph(List<Block> blocks, StringBuilder paragraph) {
+        if (paragraph.length() > 0) {
+            blocks.add(new Block(0, paragraph.toString()));
+            paragraph.setLength(0);
+        }
+    }
+
+    private static String renderText(List<Block> blocks) {
+        StringBuilder result = new StringBuilder();
+        for (Block block : blocks) {
+            if (block.level > 0) result.append(block.text).append('\n');
+            else result.append(block.text).append("\n\n");
+        }
+        return result.length() == 0 ? "(empty document)\n" : result.toString().trim() + "\n";
+    }
+
+    private static String renderMarkdown(List<Block> blocks) {
+        StringBuilder result = new StringBuilder();
+        for (Block block : blocks) {
+            if (block.level > 0) {
+                for (int i = 0; i < block.level; i++) result.append('#');
+                result.append(' ');
+            }
+            result.append(block.text).append("\n\n");
+        }
+        return result.length() == 0 ? "*(empty document)*\n" : result.toString().trim() + "\n";
+    }
+
+    private static String renderHtml(List<Block> blocks, String title) {
+        StringBuilder result = new StringBuilder("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>")
+                .append(escapeHtml(title)).append("</title></head><body>");
+        for (Block block : blocks) {
+            if (block.level > 0) result.append("<h").append(block.level).append('>')
+                    .append(escapeHtml(block.text)).append("</h").append(block.level).append('>');
+            else result.append("<p>").append(escapeHtml(block.text)).append("</p>");
+        }
+        return result.append("</body></html>").toString();
+    }
+
+    private static void writeEpub(List<Block> blocks, String title, OutputStream output) throws IOException {
+        ZipOutputStream zip = new ZipOutputStream(output, StandardCharsets.UTF_8);
+        byte[] mimetype = "application/epub+zip".getBytes(StandardCharsets.US_ASCII);
+        ZipEntry typeEntry = new ZipEntry("mimetype");
+        typeEntry.setMethod(ZipEntry.STORED);
+        typeEntry.setSize(mimetype.length);
+        typeEntry.setCompressedSize(mimetype.length);
+        CRC32 crc = new CRC32();
+        crc.update(mimetype);
+        typeEntry.setCrc(crc.getValue());
+        zip.putNextEntry(typeEntry);
+        zip.write(mimetype);
+        zip.closeEntry();
+
+        put(zip, "META-INF/container.xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        + "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
+                        + "<rootfiles><rootfile full-path=\"OEBPS/book.opf\" media-type=\"application/oebps-package+xml\"/>"
+                        + "</rootfiles></container>");
+        put(zip, "OEBPS/content.xhtml", renderXhtml(blocks, title));
+        put(zip, "OEBPS/nav.xhtml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        + "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>Contents</title></head>"
+                        + "<body><nav epub:type=\"toc\" id=\"toc\"><h1>Contents</h1><ol><li><a href=\"content.xhtml\">"
+                        + escapeHtml(title) + "</a></li></ol></nav></body></html>");
+        put(zip, "OEBPS/book.opf",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        + "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"bookid\">"
+                        + "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\">"
+                        + "<dc:identifier id=\"bookid\">urn:uuid:"
+                        + java.util.UUID.randomUUID() + "</dc:identifier><dc:title>" + escapeXml(title)
+                        + "</dc:title><dc:language>en</dc:language><meta property=\"dcterms:modified\">"
+                        + java.time.format.DateTimeFormatter.ISO_INSTANT.format(java.time.Instant.now())
+                        + "</meta></metadata><manifest>"
+                        + "<item id=\"content\" href=\"content.xhtml\" media-type=\"application/xhtml+xml\"/>"
+                        + "<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>"
+                        + "</manifest><spine><itemref idref=\"content\"/></spine></package>");
+        zip.finish();
+        zip.flush();
+    }
+
+    private static void put(ZipOutputStream zip, String name, String content) throws IOException {
+        zip.putNextEntry(new ZipEntry(name));
+        zip.write(content.getBytes(StandardCharsets.UTF_8));
+        zip.closeEntry();
+    }
+
+    private static String renderXhtml(List<Block> blocks, String title) {
+        StringBuilder result = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+                .append("<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"en\"><head><meta charset=\"utf-8\"/><title>")
+                .append(escapeHtml(title)).append("</title></head><body>");
+        for (Block block : blocks) {
+            if (block.level > 0) result.append("<h").append(block.level).append('>')
+                    .append(escapeHtml(block.text)).append("</h").append(block.level).append('>');
+            else result.append("<p>").append(escapeHtml(block.text)).append("</p>");
+        }
+        return result.append("</body></html>").toString();
+    }
+
+    private static String escapeHtml(String text) {
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&#39;");
+    }
+
+    private static String escapeXml(String text) {
+        return escapeHtml(text);
+    }
+
+    private static final class Block {
+        final int level;
+        final String text;
+
+        Block(int level, String text) {
+            this.level = level;
+            this.text = text;
+        }
+    }
+}
