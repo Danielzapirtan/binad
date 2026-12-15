@@ -80,7 +80,7 @@ final class EpubSplitter {
         }
     }
 
-    private static Map<String, byte[]> readArchive(byte[] source) throws IOException {
+    static Map<String, byte[]> readArchive(byte[] source) throws IOException {
         Map<String, byte[]> files = new LinkedHashMap<>();
         long expanded = 0;
         try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(source))) {

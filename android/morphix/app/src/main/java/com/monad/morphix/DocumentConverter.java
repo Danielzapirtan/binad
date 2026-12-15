@@ -37,6 +37,8 @@ import java.util.Locale;
 import java.util.Map;
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -68,13 +70,15 @@ final class DocumentConverter {
             blocks = readDocx(source);
             text = null;
         } else if (extension.equals("epub")) {
-            text = readEpub(source);
+            blocks = readEpub(source);
+            text = null;
         } else if (extension.equals("pdf")) {
             text = readPdf(source);
         } else if (extension.equals("txt") || extension.equals("md") || extension.equals("markdown")) {
             text = new String(source, StandardCharsets.UTF_8);
         } else if (extension.equals("html") || extension.equals("htm")) {
-            text = htmlToText(new String(source, StandardCharsets.UTF_8));
+            blocks = readHtmlBlocks(new String(source, StandardCharsets.UTF_8));
+            text = null;
         } else {
             throw new IOException("Unsupported input format: ." + extension);
         }
@@ -424,9 +428,12 @@ final class DocumentConverter {
         if (block.isImage()) return "[Image: " + block.imageAlt + "]";
         if (block.isTable()) {
             StringBuilder table = new StringBuilder("[Table] ");
-            for (List<String> row : block.tableRows) {
+            for (List<TableCell> row : block.tableRows) {
                 if (table.length() > 8) table.append(" | ");
-                table.append(String.join(" / ", row));
+                for (int i = 0; i < row.size(); i++) {
+                    if (i > 0) table.append(" / ");
+                    table.append(row.get(i).plainText());
+                }
             }
             return table.toString();
         }
@@ -682,26 +689,175 @@ final class DocumentConverter {
         }
     }
 
-    private static String readEpub(byte[] bytes) throws IOException {
-        StringBuilder text = new StringBuilder();
-        try (ZipInputStream zip = new ZipInputStream(new java.io.ByteArrayInputStream(bytes))) {
-            ZipEntry entry;
-            int total = 0;
-            while ((entry = zip.getNextEntry()) != null) {
-                String name = entry.getName().toLowerCase(Locale.ROOT);
-                if (!entry.isDirectory() && (name.endsWith(".xhtml") || name.endsWith(".html") || name.endsWith(".htm"))) {
-                    byte[] content = readLimited(zip, MAX_DECOMPRESSED_BYTES - total);
-                    total += content.length;
-                    text.append(htmlToText(new String(content, StandardCharsets.UTF_8))).append("\n\n");
-                    if (total >= MAX_DECOMPRESSED_BYTES) throw new IOException("EPUB expands beyond the 256 MB limit.");
-                }
-                zip.closeEntry();
+    private static List<Block> readEpub(byte[] bytes) throws IOException {
+        Map<String, byte[]> files = EpubSplitter.readArchive(bytes);
+        Map<String, ImageAsset> imageCache = new HashMap<>();
+        int[] imageSequence = {0};
+        List<Block> blocks = new ArrayList<>();
+        for (Map.Entry<String, byte[]> entry : files.entrySet()) {
+            String name = entry.getKey().toLowerCase(Locale.ROOT);
+            if (name.endsWith(".xhtml") || name.endsWith(".html") || name.endsWith(".htm")) {
+                blocks.addAll(readHtmlBlocks(new String(entry.getValue(), StandardCharsets.UTF_8),
+                        files, entry.getKey(), imageCache, imageSequence));
             }
-        } catch (IllegalArgumentException error) {
-            throw new IOException("Invalid EPUB archive.", error);
         }
-        if (text.length() == 0) throw new IOException("No readable XHTML content was found in the EPUB.");
-        return text.toString();
+        if (blocks.isEmpty()) throw new IOException("No readable XHTML content was found in the EPUB.");
+        return blocks;
+    }
+
+    private static List<Block> readHtmlBlocks(String html) throws IOException {
+        return readHtmlBlocks(html, null, null, new HashMap<>(), new int[]{0});
+    }
+
+    private static List<Block> readHtmlBlocks(
+            String html, Map<String, byte[]> resources, String documentPath,
+            Map<String, ImageAsset> imageCache, int[] imageSequence) throws IOException {
+        String source = html.replaceAll("(?is)<script\\b[^>]*>.*?</script>", "")
+                .replaceAll("(?is)<style\\b[^>]*>.*?</style>", "")
+                .replaceAll("(?s)<!--.*?-->", "");
+        Pattern imageTag = Pattern.compile("(?is)<img\\b([^>]*)>");
+        Pattern attribute = Pattern.compile(
+                "(?is)([a-zA-Z_:][a-zA-Z0-9_:.-]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))");
+        Matcher matcher = imageTag.matcher(source);
+        List<Block> blocks = new ArrayList<>();
+        int cursor = 0;
+        while (matcher.find()) {
+            addHtmlTextBlocks(blocks, source.substring(cursor, matcher.start()));
+            Map<String, String> attributes = new HashMap<>();
+            Matcher attributeMatcher = attribute.matcher(matcher.group(1));
+            while (attributeMatcher.find()) {
+                String value = attributeMatcher.group(2) != null ? attributeMatcher.group(2)
+                        : attributeMatcher.group(3) != null ? attributeMatcher.group(3)
+                        : attributeMatcher.group(4);
+                attributes.put(attributeMatcher.group(1).toLowerCase(Locale.ROOT), decodeEntities(value));
+            }
+            String alt = attributes.getOrDefault("alt", "");
+            ImageAsset image = resolveHtmlImage(
+                    attributes.getOrDefault("src", ""), resources, documentPath,
+                    imageCache, imageSequence);
+            blocks.add(image == null
+                    ? new Block(0, "[Image: " + (alt.isEmpty() ? "linked image" : alt) + "]")
+                    : Block.image(image, alt, 0, 0));
+            cursor = matcher.end();
+        }
+        addHtmlTextBlocks(blocks, source.substring(cursor));
+        return blocks;
+    }
+
+    private static void addHtmlTextBlocks(List<Block> blocks, String html) {
+        String text = htmlToText(html);
+        if (!text.isEmpty()) blocks.addAll(parseBlocks(text));
+    }
+
+    private static ImageAsset resolveHtmlImage(
+            String source, Map<String, byte[]> resources, String documentPath,
+            Map<String, ImageAsset> imageCache, int[] imageSequence) throws IOException {
+        if (source.regionMatches(true, 0, "data:image/", 0, "data:image/".length())) {
+            return readDataImage(source, imageSequence);
+        }
+        if (resources == null || documentPath == null) return null;
+        String path = resolveEpubImagePath(documentPath, source);
+        if (path == null) return null;
+        ImageAsset cached = imageCache.get(path);
+        if (cached != null) return cached;
+        byte[] imageBytes = resources.get(path);
+        if (imageBytes == null) return null;
+        String extension = path.substring(path.lastIndexOf('/') + 1);
+        int dot = extension.lastIndexOf('.');
+        extension = dot >= 0 ? extension.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+        if (!extension.matches("[a-z0-9]{1,8}")) extension = "img";
+        String mimeType = imageMimeType(extension);
+        if (!mimeType.startsWith("image/")) {
+            mimeType = sniffImageMimeType(imageBytes);
+            if (mimeType == null) return null;
+            extension = extensionForImageMimeType(mimeType);
+        }
+        ImageAsset image = new ImageAsset("epubImage" + (++imageSequence[0]),
+                extension, mimeType, imageBytes);
+        imageCache.put(path, image);
+        return image;
+    }
+
+    private static ImageAsset readDataImage(String source, int[] imageSequence) throws IOException {
+        int comma = source.indexOf(',');
+        if (comma < 0) throw new IOException("Invalid embedded image data URI.");
+        String[] metadata = source.substring(5, comma).split(";");
+        String mimeType = metadata[0].toLowerCase(Locale.ROOT);
+        if (!mimeType.startsWith("image/")) throw new IOException("Unsupported embedded image data URI.");
+        boolean base64 = false;
+        for (int i = 1; i < metadata.length; i++) {
+            if (metadata[i].equalsIgnoreCase("base64")) base64 = true;
+        }
+        if (!base64) throw new IOException("Embedded HTML images must use base64 data URIs.");
+        byte[] imageBytes;
+        try {
+            imageBytes = Base64.decode(source.substring(comma + 1), Base64.DEFAULT);
+        } catch (IllegalArgumentException error) {
+            throw new IOException("Invalid embedded image data URI.", error);
+        }
+        if (imageBytes.length == 0 || imageBytes.length > MAX_DECOMPRESSED_BYTES) {
+            throw new IOException("Embedded image data is empty or exceeds the supported size limit.");
+        }
+        String extension = extensionForImageMimeType(mimeType);
+        return new ImageAsset("htmlImage" + (++imageSequence[0]), extension, mimeType, imageBytes);
+    }
+
+    private static String resolveEpubImagePath(String documentPath, String source) {
+        try {
+            URI uri = new URI(source);
+            if (uri.isAbsolute() || uri.getRawAuthority() != null || uri.getPath() == null) return null;
+            String path = uri.getPath();
+            if (path.isEmpty()) return null;
+            List<String> segments = new ArrayList<>();
+            if (!path.startsWith("/")) {
+                int parent = documentPath.lastIndexOf('/');
+                if (parent >= 0) {
+                    for (String segment : documentPath.substring(0, parent).split("/")) {
+                        if (!segment.isEmpty()) segments.add(segment);
+                    }
+                }
+            }
+            for (String segment : path.split("/")) {
+                if (segment.isEmpty() || segment.equals(".")) continue;
+                if (segment.equals("..")) {
+                    if (segments.isEmpty()) return null;
+                    segments.remove(segments.size() - 1);
+                } else {
+                    segments.add(segment);
+                }
+            }
+            return String.join("/", segments);
+        } catch (URISyntaxException error) {
+            return null;
+        }
+    }
+
+    private static String sniffImageMimeType(byte[] bytes) {
+        if (bytes.length >= 8 && bytes[0] == (byte) 0x89 && bytes[1] == 'P'
+                && bytes[2] == 'N' && bytes[3] == 'G') return "image/png";
+        if (bytes.length >= 3 && bytes[0] == (byte) 0xff && bytes[1] == (byte) 0xd8
+                && bytes[2] == (byte) 0xff) return "image/jpeg";
+        if (bytes.length >= 6 && (new String(bytes, 0, 6, StandardCharsets.US_ASCII).equals("GIF87a")
+                || new String(bytes, 0, 6, StandardCharsets.US_ASCII).equals("GIF89a"))) return "image/gif";
+        if (bytes.length >= 12 && new String(bytes, 0, 4, StandardCharsets.US_ASCII).equals("RIFF")
+                && new String(bytes, 8, 4, StandardCharsets.US_ASCII).equals("WEBP")) return "image/webp";
+        if (bytes.length >= 2 && bytes[0] == 'B' && bytes[1] == 'M') return "image/bmp";
+        return null;
+    }
+
+    private static String extensionForImageMimeType(String mimeType) {
+        switch (mimeType) {
+            case "image/jpeg": return "jpg";
+            case "image/png": return "png";
+            case "image/gif": return "gif";
+            case "image/bmp": return "bmp";
+            case "image/tiff": return "tif";
+            case "image/webp": return "webp";
+            case "image/svg+xml": return "svg";
+            default:
+                String subtype = mimeType.substring("image/".length()).replace("+xml", "");
+                return subtype.matches("[a-z0-9]{1,8}") ? subtype : "img";
+        }
     }
 
     static String htmlToText(String html) {
@@ -855,9 +1011,9 @@ final class DocumentConverter {
         final List<Block> blocks = new ArrayList<>();
         private final Map<String, ImageAsset> imageRelationships;
         private StringBuilder paragraph;
-        private List<List<String>> tableRows;
-        private List<String> tableRow;
-        private StringBuilder tableCell;
+        private List<List<TableCell>> tableRows;
+        private List<TableCell> tableRow;
+        private TableCell tableCell;
         private boolean inDrawing;
         private ImageAsset drawingAsset;
         private String drawingAlt;
@@ -878,7 +1034,7 @@ final class DocumentConverter {
             } else if (tableRows != null && name.equals("tr")) {
                 tableRow = new ArrayList<>();
             } else if (tableRow != null && name.equals("tc")) {
-                tableCell = new StringBuilder();
+                tableCell = new TableCell();
             } else if (name.equals("drawing")) {
                 if (paragraph != null) flushParagraph();
                 inDrawing = true;
@@ -935,8 +1091,8 @@ final class DocumentConverter {
             } else if (name.equals("drawing") && inDrawing) {
                 if (drawingAsset != null) {
                     if (tableCell != null) {
-                        if (tableCell.length() > 0) tableCell.append('\n');
-                        tableCell.append(drawingAlt.isEmpty() ? "[Image]" : "[Image: " + drawingAlt + "]");
+                        tableCell.blocks.add(Block.image(
+                                drawingAsset, drawingAlt, drawingWidth, drawingHeight));
                     } else {
                         blocks.add(Block.image(drawingAsset, drawingAlt, drawingWidth, drawingHeight));
                     }
@@ -944,7 +1100,7 @@ final class DocumentConverter {
                 inDrawing = false;
                 drawingAsset = null;
             } else if (name.equals("tc") && tableCell != null && tableRow != null) {
-                tableRow.add(tableCell.toString());
+                tableRow.add(tableCell);
                 tableCell = null;
             } else if (name.equals("tr") && tableRow != null && tableRows != null) {
                 tableRows.add(tableRow);
@@ -959,8 +1115,7 @@ final class DocumentConverter {
             String value = paragraph.toString().trim();
             if (value.isEmpty()) return;
             if (tableCell != null) {
-                if (tableCell.length() > 0) tableCell.append('\n');
-                tableCell.append(value);
+                tableCell.appendText(value);
             } else {
                 blocks.add(new Block(headingLevel, value));
             }
@@ -996,8 +1151,12 @@ final class DocumentConverter {
                 result.append("[Image: ").append(block.imageAlt.isEmpty() ? "embedded image" : block.imageAlt)
                         .append("]\n\n");
             } else if (block.isTable()) {
-                for (List<String> row : block.tableRows) {
-                    result.append(String.join("\t", row)).append('\n');
+                for (List<TableCell> row : block.tableRows) {
+                    for (int i = 0; i < row.size(); i++) {
+                        if (i > 0) result.append('\t');
+                        result.append(row.get(i).plainText());
+                    }
+                    result.append('\n');
                 }
                 result.append('\n');
             } else if (block.level > 0) result.append(block.text).append('\n');
@@ -1095,7 +1254,7 @@ final class DocumentConverter {
             bounds.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(block.image.bytes, 0, block.image.bytes.length, bounds);
             if (bounds.outWidth < 1 || bounds.outHeight < 1) {
-                throw new IOException("An embedded DOCX image could not be decoded for PDF output.");
+                throw new IOException("An embedded image could not be decoded for PDF output.");
             }
             int sampleSize = 1;
             while (Math.max(bounds.outWidth / sampleSize, bounds.outHeight / sampleSize) > 1800) {
@@ -1106,7 +1265,7 @@ final class DocumentConverter {
             Bitmap bitmap = BitmapFactory.decodeByteArray(
                     block.image.bytes, 0, block.image.bytes.length, options);
             if (bitmap == null) {
-                throw new IOException("An embedded DOCX image format is not supported for PDF output.");
+                throw new IOException("An embedded image format is not supported for PDF output.");
             }
             try {
                 float imageWidth = block.imageWidth > 0
@@ -1131,9 +1290,9 @@ final class DocumentConverter {
             }
         }
 
-        private void writeTable(List<List<String>> rows) {
+        private void writeTable(List<List<TableCell>> rows) throws IOException {
             int columnCount = 0;
-            for (List<String> row : rows) columnCount = Math.max(columnCount, row.size());
+            for (List<TableCell> row : rows) columnCount = Math.max(columnCount, row.size());
             if (columnCount == 0) return;
             float columnWidth = (float) CONTENT_WIDTH / columnCount;
             TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
@@ -1141,61 +1300,134 @@ final class DocumentConverter {
             paint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
             paint.setTextSize(11);
 
-            for (List<String> row : rows) {
-                List<StaticLayout> cells = new ArrayList<>();
+            for (List<TableCell> row : rows) {
+                List<TableCellLayout> cells = new ArrayList<>();
                 int rowHeight = 28;
-                for (int column = 0; column < columnCount; column++) {
-                    String text = column < row.size() ? row.get(column) : "";
-                    StaticLayout layout = StaticLayout.Builder
-                            .obtain(text.isEmpty() ? " " : text, 0,
-                                    text.isEmpty() ? 1 : text.length(), paint,
-                                    Math.max(1, (int) columnWidth - 12))
+                try {
+                    for (int column = 0; column < columnCount; column++) {
+                        TableCell cell = column < row.size() ? row.get(column) : new TableCell();
+                        TableCellLayout layout = layoutTableCell(
+                                cell, paint, Math.max(1, (int) columnWidth - 12));
+                        cells.add(layout);
+                        rowHeight = Math.max(rowHeight, layout.height + 12);
+                    }
+
+                    if (y + Math.min(rowHeight, CONTENT_BOTTOM - MARGIN) > CONTENT_BOTTOM && y > MARGIN) {
+                        finishPage();
+                        startPage();
+                    }
+                    int rowOffset = 0;
+                    while (rowOffset < rowHeight) {
+                        if (y >= CONTENT_BOTTOM) {
+                            finishPage();
+                            startPage();
+                        }
+                        int fragmentHeight = Math.min(rowHeight - rowOffset, CONTENT_BOTTOM - y);
+                        float right = MARGIN + CONTENT_WIDTH;
+                        float bottom = y + fragmentHeight;
+                        Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+                        border.setColor(android.graphics.Color.DKGRAY);
+                        border.setStyle(Paint.Style.STROKE);
+                        border.setStrokeWidth(0.6f);
+                        canvas.drawRect(MARGIN, y, right, bottom, border);
+                        for (int column = 1; column < columnCount; column++) {
+                            float x = MARGIN + columnWidth * column;
+                            canvas.drawLine(x, y, x, bottom, border);
+                        }
+                        for (int column = 0; column < columnCount; column++) {
+                            float cellLeft = MARGIN + columnWidth * column;
+                            canvas.save();
+                            canvas.clipRect(cellLeft, y, cellLeft + columnWidth, bottom);
+                            for (TableCellPart part : cells.get(column).parts) {
+                                float partTop = y - rowOffset + 6 + part.top;
+                                if (part.layout != null) {
+                                    canvas.save();
+                                    canvas.translate(cellLeft + 6, partTop);
+                                    part.layout.draw(canvas);
+                                    canvas.restore();
+                                } else {
+                                    canvas.drawBitmap(part.bitmap, null,
+                                            new RectF(cellLeft + 6, partTop,
+                                                    cellLeft + 6 + part.width,
+                                                    partTop + part.height),
+                                            new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG));
+                                }
+                            }
+                            canvas.restore();
+                        }
+                        y += fragmentHeight;
+                        rowOffset += fragmentHeight;
+                        if (rowOffset < rowHeight) {
+                            finishPage();
+                            startPage();
+                        }
+                    }
+                } finally {
+                    for (TableCellLayout cell : cells) cell.recycleImages();
+                }
+            }
+        }
+
+        private TableCellLayout layoutTableCell(TableCell cell, TextPaint paint, int width)
+                throws IOException {
+            TableCellLayout result = new TableCellLayout();
+            float top = 0;
+            try {
+                for (Block block : cell.blocks) {
+                    if (block.isImage()) {
+                        TableCellPart image = layoutTableImage(block, width, top);
+                        result.parts.add(image);
+                        top += image.height + 4;
+                    } else if (!block.text.isEmpty()) {
+                        StaticLayout text = StaticLayout.Builder
+                                .obtain(block.text, 0, block.text.length(), paint, width)
+                                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                                .setIncludePad(false)
+                                .build();
+                        result.parts.add(new TableCellPart(text, top));
+                        top += text.getHeight() + 4;
+                    }
+                }
+                if (result.parts.isEmpty()) {
+                    StaticLayout blank = StaticLayout.Builder
+                            .obtain(" ", 0, 1, paint, width)
                             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
                             .setIncludePad(false)
                             .build();
-                    cells.add(layout);
-                    rowHeight = Math.max(rowHeight, layout.getHeight() + 12);
+                    result.parts.add(new TableCellPart(blank, 0));
+                    top = blank.getHeight();
                 }
-
-                if (y + Math.min(rowHeight, CONTENT_BOTTOM - MARGIN) > CONTENT_BOTTOM && y > MARGIN) {
-                    finishPage();
-                    startPage();
-                }
-                int rowOffset = 0;
-                while (rowOffset < rowHeight) {
-                    if (y >= CONTENT_BOTTOM) {
-                        finishPage();
-                        startPage();
-                    }
-                    int fragmentHeight = Math.min(rowHeight - rowOffset, CONTENT_BOTTOM - y);
-                    float right = MARGIN + CONTENT_WIDTH;
-                    float bottom = y + fragmentHeight;
-                    Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
-                    border.setColor(android.graphics.Color.DKGRAY);
-                    border.setStyle(Paint.Style.STROKE);
-                    border.setStrokeWidth(0.6f);
-                    canvas.drawRect(MARGIN, y, right, bottom, border);
-                    for (int column = 1; column < columnCount; column++) {
-                        float x = MARGIN + columnWidth * column;
-                        canvas.drawLine(x, y, x, bottom, border);
-                    }
-                    for (int column = 0; column < columnCount; column++) {
-                        StaticLayout layout = cells.get(column);
-                        canvas.save();
-                        canvas.translate(MARGIN + columnWidth * column + 6, y + 6 - rowOffset);
-                        canvas.clipRect(0, rowOffset - 6,
-                                Math.max(1, columnWidth - 12), rowOffset - 6 + fragmentHeight);
-                        layout.draw(canvas);
-                        canvas.restore();
-                    }
-                    y += fragmentHeight;
-                    rowOffset += fragmentHeight;
-                    if (rowOffset < rowHeight) {
-                        finishPage();
-                        startPage();
-                    }
-                }
+                result.height = (int) Math.ceil(top);
+                return result;
+            } catch (IOException error) {
+                result.recycleImages();
+                throw error;
             }
+        }
+
+        private TableCellPart layoutTableImage(Block block, int maxWidth, float top) throws IOException {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(block.image.bytes, 0, block.image.bytes.length, bounds);
+            if (bounds.outWidth < 1 || bounds.outHeight < 1) {
+                throw new IOException("An embedded DOCX table image could not be decoded for PDF output.");
+            }
+            float scale = Math.min(1f, Math.min((float) maxWidth / bounds.outWidth,
+                    140f / bounds.outHeight));
+            int sampleSize = 1;
+            while (Math.max(bounds.outWidth / sampleSize, bounds.outHeight / sampleSize) > 900) {
+                sampleSize *= 2;
+            }
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = sampleSize;
+            Bitmap bitmap = BitmapFactory.decodeByteArray(
+                    block.image.bytes, 0, block.image.bytes.length, options);
+            if (bitmap == null) {
+                throw new IOException("An embedded DOCX table image format is not supported for PDF output.");
+            }
+            return new TableCellPart(bitmap, top,
+                    Math.max(1, bounds.outWidth * scale),
+                    Math.max(1, bounds.outHeight * scale));
         }
 
         private void startPage() {
@@ -1243,10 +1475,10 @@ final class DocumentConverter {
             }
             if (block.isTable()) {
                 int columns = 0;
-                for (List<String> row : block.tableRows) columns = Math.max(columns, row.size());
+                for (List<TableCell> row : block.tableRows) columns = Math.max(columns, row.size());
                 if (columns == 0) continue;
                 for (int rowIndex = 0; rowIndex < block.tableRows.size(); rowIndex++) {
-                    List<String> row = block.tableRows.get(rowIndex);
+                    List<TableCell> row = block.tableRows.get(rowIndex);
                     appendMarkdownRow(result, row, columns);
                     if (rowIndex == 0) {
                         result.append('|');
@@ -1266,10 +1498,10 @@ final class DocumentConverter {
         return result.length() == 0 ? "*(empty document)*\n" : result.toString().trim() + "\n";
     }
 
-    private static void appendMarkdownRow(StringBuilder result, List<String> row, int columns) {
+    private static void appendMarkdownRow(StringBuilder result, List<TableCell> row, int columns) {
         result.append('|');
         for (int column = 0; column < columns; column++) {
-            String cell = column < row.size() ? row.get(column) : "";
+            String cell = column < row.size() ? row.get(column).markdownText() : "";
             result.append(' ').append(cell.replace("|", "\\|").replace("\n", "<br>")).append(" |");
         }
         result.append('\n');
@@ -1280,7 +1512,7 @@ final class DocumentConverter {
                 .append(escapeHtml(title)).append("</title></head><body>");
         for (Block block : blocks) {
             if (block.isImage()) appendHtmlImage(result, block, imageDataUri(block.image));
-            else if (block.isTable()) appendHtmlTable(result, block.tableRows);
+            else if (block.isTable()) appendHtmlTable(result, block.tableRows, false);
             else if (block.level > 0) result.append("<h").append(block.level).append('>')
                     .append(escapeHtml(block.text)).append("</h").append(block.level).append('>');
             else result.append("<p>").append(escapeHtml(block.text)).append("</p>");
@@ -1358,7 +1590,7 @@ final class DocumentConverter {
             if (block.isImage()) {
                 appendDocxImage(xml, block, relationshipIds.get(block.image), ++imageIndex);
             } else if (block.isTable()) {
-                appendDocxTable(xml, block.tableRows);
+                imageIndex = appendDocxTable(xml, block.tableRows, relationshipIds, imageIndex);
                 continue;
             } else {
                 xml.append("<w:p>");
@@ -1397,10 +1629,12 @@ final class DocumentConverter {
                 .append("</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>");
     }
 
-    private static void appendDocxTable(StringBuilder xml, List<List<String>> rows) {
+    private static int appendDocxTable(
+            StringBuilder xml, List<List<TableCell>> rows,
+            Map<ImageAsset, String> relationshipIds, int imageIndex) {
         int columns = 0;
-        for (List<String> row : rows) columns = Math.max(columns, row.size());
-        if (columns == 0) return;
+        for (List<TableCell> row : rows) columns = Math.max(columns, row.size());
+        if (columns == 0) return imageIndex;
         int columnWidth = 9360 / columns;
         xml.append("<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders>");
         for (String edge : new String[]{"top", "left", "bottom", "right", "insideH", "insideV"}) {
@@ -1412,21 +1646,29 @@ final class DocumentConverter {
             xml.append("<w:gridCol w:w=\"").append(columnWidth).append("\"/>");
         }
         xml.append("</w:tblGrid>");
-        for (List<String> row : rows) {
+        for (List<TableCell> row : rows) {
             xml.append("<w:tr>");
             for (int column = 0; column < columns; column++) {
-                String text = column < row.size() ? row.get(column) : "";
                 xml.append("<w:tc><w:tcPr><w:tcW w:w=\"").append(columnWidth)
                         .append("\" w:type=\"dxa\"/></w:tcPr>");
-                for (String line : text.split("\n", -1)) {
-                    xml.append("<w:p><w:r><w:t xml:space=\"preserve\">")
-                            .append(escapeXml(line)).append("</w:t></w:r></w:p>");
+                TableCell cell = column < row.size() ? row.get(column) : new TableCell();
+                if (cell.blocks.isEmpty()) xml.append("<w:p/>");
+                for (Block block : cell.blocks) {
+                    if (block.isImage()) {
+                        appendDocxImage(xml, block, relationshipIds.get(block.image), ++imageIndex);
+                    } else {
+                        for (String line : block.text.split("\n", -1)) {
+                            xml.append("<w:p><w:r><w:t xml:space=\"preserve\">")
+                                    .append(escapeXml(line)).append("</w:t></w:r></w:p>");
+                        }
+                    }
                 }
                 xml.append("</w:tc>");
             }
             xml.append("</w:tr>");
         }
         xml.append("</w:tbl>");
+        return imageIndex;
     }
 
     private static String renderDocxStyles() {
@@ -1508,7 +1750,7 @@ final class DocumentConverter {
             if (block.isImage()) {
                 result.append("<p><img src=\"images/").append(escapeHtml(block.image.fileName()))
                         .append("\" alt=\"").append(escapeHtml(block.imageAlt)).append("\" /></p>");
-            } else if (block.isTable()) appendHtmlTable(result, block.tableRows);
+            } else if (block.isTable()) appendHtmlTable(result, block.tableRows, true);
             else if (block.level > 0) result.append("<h").append(block.level).append('>')
                     .append(escapeHtml(block.text)).append("</h").append(block.level).append('>');
             else result.append("<p>").append(escapeHtml(block.text)).append("</p>");
@@ -1530,16 +1772,37 @@ final class DocumentConverter {
         Map<String, ImageAsset> images = new LinkedHashMap<>();
         for (Block block : blocks) {
             if (block.isImage()) images.put(block.image.id, block.image);
+            if (block.isTable()) {
+                for (List<TableCell> row : block.tableRows) {
+                    for (TableCell cell : row) {
+                        for (Block content : cell.blocks) {
+                            if (content.isImage()) images.put(content.image.id, content.image);
+                        }
+                    }
+                }
+            }
         }
         return new ArrayList<>(images.values());
     }
 
-    private static void appendHtmlTable(StringBuilder result, List<List<String>> rows) {
+    private static void appendHtmlTable(
+            StringBuilder result, List<List<TableCell>> rows, boolean epub) {
         result.append("<table><tbody>");
-        for (List<String> row : rows) {
+        for (List<TableCell> row : rows) {
             result.append("<tr>");
-            for (String cell : row) {
-                result.append("<td>").append(escapeHtml(cell).replace("\n", "<br/>")).append("</td>");
+            for (TableCell cell : row) {
+                result.append("<td>");
+                for (Block block : cell.blocks) {
+                    if (block.isImage()) {
+                        String source = epub ? "images/" + block.image.fileName()
+                                : imageDataUri(block.image);
+                        result.append("<img src=\"").append(escapeHtml(source)).append("\" alt=\"")
+                                .append(escapeHtml(block.imageAlt)).append("\" />");
+                    } else {
+                        result.append(escapeHtml(block.text).replace("\n", "<br/>"));
+                    }
+                }
+                result.append("</td>");
             }
             result.append("</tr>");
         }
@@ -1568,7 +1831,7 @@ final class DocumentConverter {
     private static final class Block {
         final int level;
         final String text;
-        final List<List<String>> tableRows;
+        final List<List<TableCell>> tableRows;
         final ImageAsset image;
         final String imageAlt;
         final long imageWidth;
@@ -1584,7 +1847,7 @@ final class DocumentConverter {
             this.imageHeight = 0;
         }
 
-        private Block(List<List<String>> tableRows) {
+        private Block(List<List<TableCell>> tableRows) {
             this.level = 0;
             this.text = "";
             this.tableRows = tableRows;
@@ -1604,7 +1867,7 @@ final class DocumentConverter {
             this.imageHeight = height;
         }
 
-        static Block table(List<List<String>> rows) {
+        static Block table(List<List<TableCell>> rows) {
             return new Block(rows);
         }
 
@@ -1618,6 +1881,79 @@ final class DocumentConverter {
 
         boolean isImage() {
             return image != null;
+        }
+    }
+
+    private static final class TableCell {
+        final List<Block> blocks = new ArrayList<>();
+
+        void appendText(String text) {
+            if (!blocks.isEmpty() && !blocks.get(blocks.size() - 1).isImage()) {
+                int last = blocks.size() - 1;
+                blocks.set(last, new Block(0, blocks.get(last).text + "\n" + text));
+            } else {
+                blocks.add(new Block(0, text));
+            }
+        }
+
+        String plainText() {
+            StringBuilder text = new StringBuilder();
+            for (Block block : blocks) {
+                if (text.length() > 0) text.append('\n');
+                text.append(block.isImage()
+                        ? "[Image: " + (block.imageAlt.isEmpty() ? "embedded image" : block.imageAlt) + "]"
+                        : block.text);
+            }
+            return text.toString();
+        }
+
+        String markdownText() {
+            StringBuilder text = new StringBuilder();
+            for (Block block : blocks) {
+                if (text.length() > 0) text.append('\n');
+                if (block.isImage()) {
+                    text.append("![").append(block.imageAlt.replace("]", "\\]")).append("](")
+                            .append(imageDataUri(block.image)).append(')');
+                } else {
+                    text.append(block.text);
+                }
+            }
+            return text.toString();
+        }
+    }
+
+    private static final class TableCellLayout {
+        final List<TableCellPart> parts = new ArrayList<>();
+        int height;
+
+        void recycleImages() {
+            for (TableCellPart part : parts) {
+                if (part.bitmap != null && !part.bitmap.isRecycled()) part.bitmap.recycle();
+            }
+        }
+    }
+
+    private static final class TableCellPart {
+        final StaticLayout layout;
+        final Bitmap bitmap;
+        final float top;
+        final float width;
+        final float height;
+
+        TableCellPart(StaticLayout layout, float top) {
+            this.layout = layout;
+            this.bitmap = null;
+            this.top = top;
+            this.width = 0;
+            this.height = layout.getHeight();
+        }
+
+        TableCellPart(Bitmap bitmap, float top, float width, float height) {
+            this.layout = null;
+            this.bitmap = bitmap;
+            this.top = top;
+            this.width = width;
+            this.height = height;
         }
     }
 
