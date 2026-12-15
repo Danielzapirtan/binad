@@ -24,7 +24,9 @@ Base is about 161 MB. Large-v3 int8 is also available on demand and is about
 downloading. Large-v3 may be slow or fail on devices with limited memory.
 All model choices include Romanian support; choose automatic detection or
 Romanian, English, German, or French. Model files are stored in app-private
-storage and can be removed from the app.
+storage and can be removed from the app. Downloads can be canceled and resumed
+by choosing Download again; completed files are checksum-verified and partial
+files are retained for resuming after an interruption.
 
 ## Current scope
 

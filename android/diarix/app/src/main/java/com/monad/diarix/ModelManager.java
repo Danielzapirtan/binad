@@ -19,6 +19,7 @@ import java.util.Locale;
 final class ModelManager {
     private static final String HUGGING_FACE =
             "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-";
+    private static final int HTTP_RANGE_NOT_SATISFIABLE = 416;
 
     enum Variant {
         TINY("tiny", "Tiny (about 103 MB)", new ModelFile[]{
@@ -61,11 +62,26 @@ final class ModelManager {
             File directory = modelDirectory(context, this);
             for (ModelFile modelFile : files) {
                 File file = new File(directory, modelFile.name);
-                if (!file.isFile() || file.length() != modelFile.size) {
-                    bytes += modelFile.size;
+                if (file.isFile() && file.length() == modelFile.size) {
+                    continue;
                 }
+                File partial = new File(directory, modelFile.name + ".part");
+                long partialBytes = partial.isFile() ? partial.length() : 0;
+                bytes += partialBytes < modelFile.size
+                        ? modelFile.size - partialBytes : modelFile.size;
             }
             return bytes;
+        }
+
+        boolean hasPartialDownload(Context context) {
+            File directory = modelDirectory(context, this);
+            for (ModelFile modelFile : files) {
+                File partial = new File(directory, modelFile.name + ".part");
+                if (partial.isFile() && partial.length() > 0) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -73,6 +89,46 @@ final class ModelManager {
 
     interface ProgressListener {
         void onProgress(int percent, String message);
+    }
+
+    static final class DownloadControl {
+        private volatile boolean cancelled;
+        private volatile HttpURLConnection connection;
+
+        void cancel() {
+            cancelled = true;
+            HttpURLConnection activeConnection = connection;
+            if (activeConnection != null) {
+                activeConnection.disconnect();
+            }
+        }
+
+        boolean isCancelled() {
+            return cancelled;
+        }
+
+        void checkCancelled() throws DownloadCancelledException {
+            if (cancelled) {
+                throw new DownloadCancelledException();
+            }
+        }
+
+        void attach(HttpURLConnection activeConnection) throws DownloadCancelledException {
+            connection = activeConnection;
+            checkCancelled();
+        }
+
+        void detach(HttpURLConnection activeConnection) {
+            if (connection == activeConnection) {
+                connection = null;
+            }
+        }
+    }
+
+    static final class DownloadCancelledException extends IOException {
+        DownloadCancelledException() {
+            super("Model download canceled.");
+        }
     }
 
     private static final class ModelFile {
@@ -110,7 +166,10 @@ final class ModelManager {
     }
 
     static void download(
-            Context context, Variant variant, ProgressListener listener) throws IOException {
+            Context context,
+            Variant variant,
+            ProgressListener listener,
+            DownloadControl control) throws IOException {
         File directory = modelDirectory(context, variant);
         if (!directory.isDirectory() && !directory.mkdirs()) {
             throw new IOException("Could not create model directory.");
@@ -123,14 +182,61 @@ final class ModelManager {
         long completedBytes = 0;
 
         for (ModelFile modelFile : variant.files) {
+            control.checkCancelled();
             File destination = new File(directory, modelFile.name);
             if (destination.isFile() && destination.length() == modelFile.size
-                    && hasExpectedDigest(destination, modelFile)) {
+                    && hasExpectedDigest(destination, modelFile, control)) {
+                control.checkCancelled();
                 completedBytes += modelFile.size;
                 continue;
             }
 
             File temporary = new File(directory, modelFile.name + ".part");
+            if (temporary.exists() && temporary.length() > modelFile.size) {
+                deleteTemporary(temporary);
+            } else if (temporary.length() == modelFile.size) {
+                if (hasExpectedDigest(temporary, modelFile, control)) {
+                    control.checkCancelled();
+                    installTemporary(temporary, destination);
+                    completedBytes += modelFile.size;
+                    continue;
+                }
+                deleteTemporary(temporary);
+            }
+
+            downloadFile(variant, modelFile, temporary, completedBytes, totalBytes,
+                    listener, control);
+            control.checkCancelled();
+            if (temporary.length() != modelFile.size
+                    || !hasExpectedDigest(temporary, modelFile, control)) {
+                deleteTemporary(temporary);
+                throw new IOException("Downloaded model file failed its integrity check: "
+                        + modelFile.name);
+            }
+            control.checkCancelled();
+            installTemporary(temporary, destination);
+            completedBytes += modelFile.size;
+        }
+        control.checkCancelled();
+        listener.onProgress(100, "Model ready.");
+    }
+
+    private static void downloadFile(
+            Variant variant,
+            ModelFile modelFile,
+            File temporary,
+            long completedBytes,
+            long totalBytes,
+            ProgressListener listener,
+            DownloadControl control) throws IOException {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            control.checkCancelled();
+            long offset = temporary.isFile() ? temporary.length() : 0;
+            if (offset > modelFile.size) {
+                deleteTemporary(temporary);
+                offset = 0;
+            }
+
             HttpURLConnection connection = null;
             try {
                 URL url = new URL(HUGGING_FACE + variant.id + "/resolve/main/"
@@ -139,53 +245,119 @@ final class ModelManager {
                 connection.setConnectTimeout(20_000);
                 connection.setReadTimeout(60_000);
                 connection.setInstanceFollowRedirects(true);
+                if (offset > 0) {
+                    connection.setRequestProperty("Range", "bytes=" + offset + "-");
+                }
+                control.attach(connection);
                 connection.connect();
                 int responseCode = connection.getResponseCode();
-                if (responseCode < 200 || responseCode >= 300) {
-                    throw new IOException("Model download failed (HTTP " + responseCode + ").");
+                if (responseCode == HTTP_RANGE_NOT_SATISFIABLE
+                        && offset > 0 && attempt == 0) {
+                    deleteTemporary(temporary);
+                    continue;
+                }
+
+                boolean append = offset > 0
+                        && responseCode == HttpURLConnection.HTTP_PARTIAL;
+                if (offset > 0 && responseCode == HttpURLConnection.HTTP_OK) {
+                    offset = 0;
+                } else if (responseCode == HttpURLConnection.HTTP_PARTIAL
+                        && !matchesContentRange(
+                                connection.getHeaderField("Content-Range"),
+                                offset,
+                                modelFile.size)) {
+                    throw new IOException("Server returned an invalid byte range for "
+                            + modelFile.name + ".");
+                } else if (responseCode < 200 || responseCode >= 300) {
+                    throw new IOException(
+                            "Model download failed (HTTP " + responseCode + ").");
                 }
 
                 try (InputStream input = new BufferedInputStream(connection.getInputStream());
-                     BufferedOutputStream output =
-                             new BufferedOutputStream(new FileOutputStream(temporary))) {
+                     BufferedOutputStream output = new BufferedOutputStream(
+                             new FileOutputStream(temporary, append))) {
                     byte[] buffer = new byte[64 * 1024];
                     long downloadedBytes = 0;
                     int count;
-                    while ((count = input.read(buffer)) != -1) {
+                    while (true) {
+                        control.checkCancelled();
+                        count = input.read(buffer);
+                        if (count < 0) {
+                            break;
+                        }
+                        if (offset + downloadedBytes + count > modelFile.size) {
+                            throw new IOException("Server sent too much data for "
+                                    + modelFile.name + ".");
+                        }
                         output.write(buffer, 0, count);
                         downloadedBytes += count;
                         int percent = (int) Math.min(100,
-                                ((completedBytes + downloadedBytes) * 100) / totalBytes);
-                        listener.onProgress(percent, "Downloading " + modelFile.name);
+                                ((completedBytes + offset + downloadedBytes) * 100)
+                                        / totalBytes);
+                        listener.onProgress(percent, (offset > 0 ? "Resuming " : "Downloading ")
+                                + modelFile.name);
                     }
                 }
 
-                if (temporary.length() != modelFile.size
-                        || !hasExpectedDigest(temporary, modelFile)) {
-                    throw new IOException("Downloaded model file failed its integrity check: "
-                            + modelFile.name);
+                if (temporary.length() != modelFile.size) {
+                    throw new IOException("Download interrupted. Partial data was kept; "
+                            + "try again to resume " + modelFile.name + ".");
                 }
-                if (destination.exists() && !destination.delete()) {
-                    throw new IOException("Could not replace the existing model file.");
+                return;
+            } catch (IOException error) {
+                if (control.isCancelled()) {
+                    throw new DownloadCancelledException();
                 }
-                if (!temporary.renameTo(destination)) {
-                    throw new IOException("Could not save downloaded model file: "
-                            + modelFile.name);
-                }
-                completedBytes += modelFile.size;
+                throw error;
             } finally {
                 if (connection != null) {
+                    control.detach(connection);
                     connection.disconnect();
-                }
-                if (temporary.exists()) {
-                    temporary.delete();
                 }
             }
         }
-        listener.onProgress(100, "Model ready.");
+        throw new IOException("Could not resume model download: " + modelFile.name + ".");
     }
 
-    private static boolean hasExpectedDigest(File file, ModelFile modelFile) throws IOException {
+    private static boolean matchesContentRange(
+            String header, long expectedStart, long expectedSize) {
+        if (header == null || !header.startsWith("bytes ")) {
+            return false;
+        }
+        int dash = header.indexOf('-', 6);
+        int slash = header.indexOf('/', dash + 1);
+        if (dash < 0 || slash < 0) {
+            return false;
+        }
+        try {
+            long start = Long.parseLong(header.substring(6, dash));
+            long end = Long.parseLong(header.substring(dash + 1, slash));
+            long size = Long.parseLong(header.substring(slash + 1));
+            return start == expectedStart && end >= start && end < size && size == expectedSize;
+        } catch (NumberFormatException error) {
+            return false;
+        }
+    }
+
+    private static void installTemporary(File temporary, File destination) throws IOException {
+        if (destination.exists() && !destination.delete()) {
+            throw new IOException("Could not replace the existing model file.");
+        }
+        if (!temporary.renameTo(destination)) {
+            throw new IOException("Could not save downloaded model file: "
+                    + destination.getName());
+        }
+    }
+
+    private static void deleteTemporary(File temporary) throws IOException {
+        if (temporary.exists() && !temporary.delete()) {
+            throw new IOException("Could not discard incomplete model file: "
+                    + temporary.getName());
+        }
+    }
+
+    private static boolean hasExpectedDigest(
+            File file, ModelFile modelFile, DownloadControl control) throws IOException {
         try {
             MessageDigest digest = MessageDigest.getInstance(
                     modelFile.usesGitSha1() ? "SHA-1" : "SHA-256");
@@ -195,7 +367,12 @@ final class ModelManager {
             try (InputStream input = new BufferedInputStream(new FileInputStream(file))) {
                 byte[] buffer = new byte[64 * 1024];
                 int count;
-                while ((count = input.read(buffer)) != -1) {
+                while (true) {
+                    control.checkCancelled();
+                    count = input.read(buffer);
+                    if (count < 0) {
+                        break;
+                    }
                     digest.update(buffer, 0, count);
                 }
             }

@@ -46,6 +46,7 @@ public final class MainActivity extends Activity {
     private Spinner languageSpinner;
     private Button selectButton;
     private Button modelButton;
+    private Button cancelDownloadButton;
     private Button transcribeButton;
     private Button saveButton;
     private ProgressBar progressBar;
@@ -53,6 +54,7 @@ public final class MainActivity extends Activity {
     private TextView status;
     private TextView transcriptView;
     private String transcriptText = "";
+    private ModelManager.DownloadControl activeDownload;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -118,6 +120,12 @@ public final class MainActivity extends Activity {
         modelButton = new Button(this);
         modelButton.setOnClickListener(view -> downloadOrRemoveModel());
         addSpaced(page, modelButton, 8);
+
+        cancelDownloadButton = new Button(this);
+        cancelDownloadButton.setText("Cancel download");
+        cancelDownloadButton.setVisibility(View.GONE);
+        cancelDownloadButton.setOnClickListener(view -> cancelModelDownload());
+        addSpaced(page, cancelDownloadButton, 0);
 
         addSpaced(page, heading("Language"), 18);
         languageSpinner = new Spinner(this);
@@ -352,8 +360,13 @@ public final class MainActivity extends Activity {
         }
         ModelManager.Variant variant = selectedVariant();
         boolean installed = ModelManager.isInstalled(this, variant);
-        modelStatus.setText(installed ? "Installed on this device."
-                : "Not installed. Internet is required for the initial model download.");
+        if (installed) {
+            modelStatus.setText("Installed on this device.");
+        } else if (variant.hasPartialDownload(this)) {
+            modelStatus.setText("Partial download saved. Download again to resume.");
+        } else {
+            modelStatus.setText("Not installed. Internet is required for the initial model download.");
+        }
         modelButton.setText(installed ? "Remove model to free storage" : "Download model");
         transcribeButton.setEnabled(installed && !mediaItems.isEmpty());
     }
@@ -422,7 +435,11 @@ public final class MainActivity extends Activity {
             return;
         }
 
+        ModelManager.DownloadControl downloadControl = new ModelManager.DownloadControl();
+        activeDownload = downloadControl;
         setBusy(true);
+        cancelDownloadButton.setEnabled(true);
+        cancelDownloadButton.setVisibility(View.VISIBLE);
         progressBar.setVisibility(View.VISIBLE);
         progressBar.setProgress(0);
         modelButton.setEnabled(false);
@@ -430,11 +447,19 @@ public final class MainActivity extends Activity {
         executor.execute(() -> {
             try {
                 ModelManager.download(this, variant, (percent, message) -> runOnUiThread(() -> {
-                    progressBar.setProgress(percent);
-                    status.setText(message + " (" + percent + "%)");
-                }));
+                    if (!downloadControl.isCancelled()) {
+                        progressBar.setProgress(percent);
+                        status.setText(message + " (" + percent + "%)");
+                    }
+                }), downloadControl);
                 runOnUiThread(() -> {
                     status.setText("Model downloaded and verified.");
+                    finishWork();
+                });
+            } catch (ModelManager.DownloadCancelledException error) {
+                runOnUiThread(() -> {
+                    status.setText("Download canceled. Partial data was kept; download again "
+                            + "to resume.");
                     finishWork();
                 });
             } catch (Exception error) {
@@ -444,6 +469,14 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void cancelModelDownload() {
+        if (activeDownload != null) {
+            cancelDownloadButton.setEnabled(false);
+            status.setText("Canceling download...");
+            activeDownload.cancel();
+        }
     }
 
     private void transcribe() {
@@ -572,6 +605,9 @@ public final class MainActivity extends Activity {
     }
 
     private void finishWork() {
+        activeDownload = null;
+        cancelDownloadButton.setEnabled(true);
+        cancelDownloadButton.setVisibility(View.GONE);
         setBusy(false);
         modelButton.setEnabled(true);
         progressBar.setVisibility(View.GONE);
