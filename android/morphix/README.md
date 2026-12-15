@@ -42,3 +42,8 @@ Open the `android/morphix` directory in Android Studio and build the `app`
 module, or run `./gradlew :app:assembleDebug` here. The project uses Android
 Gradle Plugin 8.7.3, Java 17, and Android SDK 35. The debug APK is written to
 `app/build/outputs/apk/debug/app-debug.apk`.
+
+To build a signed release APK, run `./gradlew :app:assembleRelease`. This uses
+`~/.android/morphix-release.properties` and the keystore it references. Keep
+both files private, back them up securely, and never commit them; the same key
+is required to sign future updates.
