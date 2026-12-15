@@ -4,7 +4,6 @@ import com.k2fsa.sherpa.onnx.FeatureConfig;
 import com.k2fsa.sherpa.onnx.OfflineModelConfig;
 import com.k2fsa.sherpa.onnx.OfflineRecognizer;
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig;
-import com.k2fsa.sherpa.onnx.OfflineRecognizerResult;
 import com.k2fsa.sherpa.onnx.OfflineStream;
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig;
 
@@ -16,6 +15,10 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 final class SherpaTranscriber {
     static final int SAMPLE_RATE = 16_000;
     private static final int CHUNK_SECONDS = 30;
@@ -26,13 +29,13 @@ final class SherpaTranscriber {
     }
 
     static final class Segment {
-        final long startSeconds;
-        final long endSeconds;
+        final long startMillis;
+        final long endMillis;
         final String text;
 
-        Segment(long startSeconds, long endSeconds, String text) {
-            this.startSeconds = startSeconds;
-            this.endSeconds = endSeconds;
+        Segment(long startMillis, long endMillis, String text) {
+            this.startMillis = startMillis;
+            this.endMillis = endMillis;
             this.text = text;
         }
     }
@@ -71,7 +74,6 @@ final class SherpaTranscriber {
 
         long totalSamples = pcmFile.length() / 2;
         long processedSamples = 0;
-        long startSeconds = 0;
         List<Segment> segments = new ArrayList<>();
         OfflineRecognizer recognizer = new OfflineRecognizer(null, config);
         try (InputStream input = new BufferedInputStream(new FileInputStream(pcmFile))) {
@@ -82,25 +84,24 @@ final class SherpaTranscriber {
                     break;
                 }
                 done = samples.length < CHUNK_SAMPLES;
-                long endSeconds = startSeconds
-                        + Math.max(1, (samples.length + SAMPLE_RATE - 1) / SAMPLE_RATE);
+                long chunkStartMillis = processedSamples * 1000 / SAMPLE_RATE;
+                long chunkEndMillis = (processedSamples + samples.length) * 1000 / SAMPLE_RATE;
 
                 OfflineStream stream = recognizer.createStream();
                 try {
                     stream.setOption("max_tokens_per_second", "10");
                     stream.acceptWaveform(samples, SAMPLE_RATE);
                     recognizer.decode(stream);
-                    OfflineRecognizerResult result = recognizer.getResult(stream);
-                    String text = result.getText().trim();
-                    if (!text.isEmpty()) {
-                        segments.add(new Segment(startSeconds, endSeconds, text));
-                    }
+                    appendWhisperSegments(
+                            SherpaSegmentBridge.resultJson(stream),
+                            chunkStartMillis,
+                            chunkEndMillis - chunkStartMillis,
+                            segments);
                 } finally {
                     stream.release();
                 }
 
                 processedSamples += samples.length;
-                startSeconds = endSeconds;
                 int percent = totalSamples == 0 ? 100
                         : (int) Math.min(100, processedSamples * 100 / totalSamples);
                 listener.onProgress(percent, "Transcribing audio");
@@ -109,6 +110,55 @@ final class SherpaTranscriber {
             recognizer.release();
         }
         return segments;
+    }
+
+    private static void appendWhisperSegments(
+            String resultJson,
+            long chunkStartMillis,
+            long chunkDurationMillis,
+            List<Segment> output) throws IOException {
+        try {
+            JSONObject result = new JSONObject(resultJson);
+            JSONArray texts = result.optJSONArray("segment_texts");
+            JSONArray starts = result.optJSONArray("segment_timestamps");
+            JSONArray durations = result.optJSONArray("segment_durations");
+            if (texts == null || starts == null || durations == null) {
+                if (!result.optString("text", "").trim().isEmpty()) {
+                    throw new IOException("Whisper returned text without segment timings.");
+                }
+                return;
+            }
+            if (texts.length() != starts.length() || texts.length() != durations.length()) {
+                throw new IOException("Whisper returned incomplete segment timing data.");
+            }
+
+            for (int i = 0; i < texts.length(); i++) {
+                String text = texts.getString(i).trim();
+                double startSeconds = starts.getDouble(i);
+                double durationSeconds = durations.getDouble(i);
+                if (!Double.isFinite(startSeconds) || !Double.isFinite(durationSeconds)
+                        || durationSeconds < 0) {
+                    throw new IOException("Whisper returned invalid segment timing data.");
+                }
+                if (text.isEmpty()) {
+                    continue;
+                }
+
+                long localStartMillis = Math.max(0, Math.min(chunkDurationMillis,
+                        Math.round(startSeconds * 1000)));
+                long localEndMillis = Math.max(localStartMillis, Math.min(chunkDurationMillis,
+                        Math.round((startSeconds + durationSeconds) * 1000)));
+                if (localEndMillis <= localStartMillis) {
+                    continue;
+                }
+                output.add(new Segment(
+                        chunkStartMillis + localStartMillis,
+                        chunkStartMillis + localEndMillis,
+                        text));
+            }
+        } catch (JSONException error) {
+            throw new IOException("Could not read Whisper segment timings.", error);
+        }
     }
 
     private static float[] readChunk(InputStream input) throws IOException {

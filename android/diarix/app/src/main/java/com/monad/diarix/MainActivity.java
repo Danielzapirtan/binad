@@ -14,6 +14,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -21,25 +23,34 @@ import android.widget.Spinner;
 import android.widget.TextView;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 public final class MainActivity extends Activity {
     private static final int REQUEST_OPEN_MEDIA = 1;
     private static final int REQUEST_SAVE_TRANSCRIPT = 2;
+    private static final int REQUEST_SAVE_CLIPS = 3;
     private static final String PREFERENCES = "diarix";
     private static final String MEDIA_URIS = "media_uris";
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final List<MediaItem> mediaItems = new ArrayList<>();
+    private final List<TranscriptSection> transcriptSections = new ArrayList<>();
 
     private LinearLayout mediaList;
     private Spinner modelSpinner;
@@ -49,11 +60,12 @@ public final class MainActivity extends Activity {
     private Button cancelDownloadButton;
     private Button transcribeButton;
     private Button saveButton;
+    private Button exportClipsButton;
     private ProgressBar progressBar;
     private TextView modelStatus;
     private TextView status;
-    private TextView transcriptView;
-    private String transcriptText = "";
+    private LinearLayout transcriptList;
+    private List<ClipRequest> pendingClipExport = new ArrayList<>();
     private ModelManager.DownloadControl activeDownload;
 
     @Override
@@ -152,13 +164,9 @@ public final class MainActivity extends Activity {
         addSpaced(page, status, 8);
 
         addSpaced(page, heading("Transcript"), 22);
-        transcriptView = new TextView(this);
-        transcriptView.setTextSize(15);
-        transcriptView.setTextIsSelectable(true);
-        transcriptView.setText("Your transcript will appear here.");
-        transcriptView.setPadding(dp(12), dp(12), dp(12), dp(12));
-        transcriptView.setBackgroundColor(0xfff1f1f1);
-        addSpaced(page, transcriptView, 8);
+        transcriptList = new LinearLayout(this);
+        transcriptList.setOrientation(LinearLayout.VERTICAL);
+        addSpaced(page, transcriptList, 8);
 
         saveButton = new Button(this);
         saveButton.setText("Save transcript as .txt");
@@ -166,10 +174,16 @@ public final class MainActivity extends Activity {
         saveButton.setOnClickListener(view -> saveTranscript());
         addSpaced(page, saveButton, 8);
 
+        exportClipsButton = new Button(this);
+        exportClipsButton.setText("Export selected sections as WAV clips");
+        exportClipsButton.setEnabled(false);
+        exportClipsButton.setOnClickListener(view -> exportSelectedClips());
+        addSpaced(page, exportClipsButton, 8);
+
         TextView note = new TextView(this);
         note.setText("Model files are downloaded from the sherpa-onnx Whisper model repository "
-                + "and stored in app-private storage. Approximate timestamps mark 30-second "
-                + "transcription windows, not word-level alignment.");
+                + "and stored in app-private storage. Whisper segment timestamps are "
+                + "segment-level, not word-level alignment.");
         note.setTextSize(12);
         addSpaced(page, note, 18);
 
@@ -245,7 +259,9 @@ public final class MainActivity extends Activity {
                 status.setText(added + " media file(s) added.");
             }
         } else if (requestCode == REQUEST_SAVE_TRANSCRIPT && data.getData() != null) {
-            writeTranscript(data.getData());
+            writeTranscript(data.getData(), buildTranscriptText());
+        } else if (requestCode == REQUEST_SAVE_CLIPS && data.getData() != null) {
+            writeSelectedClips(data.getData(), new ArrayList<>(pendingClipExport));
         }
     }
 
@@ -494,12 +510,12 @@ public final class MainActivity extends Activity {
         setBusy(true);
         progressBar.setVisibility(View.VISIBLE);
         progressBar.setProgress(0);
-        transcriptView.setText("");
-        transcriptText = "";
+        transcriptSections.clear();
+        renderTranscriptSections();
 
         executor.execute(() -> {
             try {
-                StringBuilder allResults = new StringBuilder();
+                List<TranscriptSection> completedSections = new ArrayList<>();
                 for (int index = 0; index < sources.size(); index++) {
                     MediaItem item = sources.get(index);
                     int sourceIndex = index;
@@ -524,18 +540,9 @@ public final class MainActivity extends Activity {
                                             + percent / sources.size();
                                     progressBar.setProgress(overall);
                                 }));
-                        if (allResults.length() > 0) {
-                            allResults.append("\n\n");
-                        }
-                        allResults.append("=== ").append(item.name).append(" ===\n");
                         for (SherpaTranscriber.Segment segment : segments) {
-                            allResults.append('[')
-                                    .append(formatTime(segment.startSeconds))
-                                    .append(" - ")
-                                    .append(formatTime(segment.endSeconds))
-                                    .append("] ")
-                                    .append(segment.text)
-                                    .append('\n');
+                            completedSections.add(new TranscriptSection(
+                                    item, segment.startMillis, segment.endMillis, segment.text));
                         }
                     } finally {
                         if (pcmFile.exists() && !pcmFile.delete()) {
@@ -544,12 +551,11 @@ public final class MainActivity extends Activity {
                         }
                     }
                 }
-                String completed = allResults.toString().trim();
                 runOnUiThread(() -> {
-                    transcriptText = completed;
-                    transcriptView.setText(completed.isEmpty()
-                            ? "No speech was recognized." : completed);
-                    saveButton.setEnabled(!completed.isEmpty());
+                    transcriptSections.clear();
+                    transcriptSections.addAll(completedSections);
+                    renderTranscriptSections();
+                    updateTranscriptActions();
                     status.setText("Transcription complete.");
                     finishWork();
                 });
@@ -573,7 +579,7 @@ public final class MainActivity extends Activity {
     }
 
     private void saveTranscript() {
-        if (transcriptText.isEmpty()) {
+        if (transcriptSections.isEmpty()) {
             return;
         }
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
@@ -583,16 +589,244 @@ public final class MainActivity extends Activity {
         startActivityForResult(intent, REQUEST_SAVE_TRANSCRIPT);
     }
 
-    private void writeTranscript(Uri destination) {
+    private void writeTranscript(Uri destination, String text) {
         try (OutputStream output = getContentResolver().openOutputStream(destination, "w")) {
             if (output == null) {
                 throw new IllegalStateException("Could not open the selected destination.");
             }
-            output.write(transcriptText.getBytes(StandardCharsets.UTF_8));
+            output.write(text.getBytes(StandardCharsets.UTF_8));
             status.setText("Transcript saved.");
         } catch (Exception error) {
             status.setText("Could not save transcript: " + error.getMessage());
         }
+    }
+
+    private void renderTranscriptSections() {
+        transcriptList.removeAllViews();
+        if (transcriptSections.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("Your transcript will appear here.");
+            empty.setTextSize(15);
+            empty.setPadding(dp(12), dp(12), dp(12), dp(12));
+            empty.setBackgroundColor(0xfff1f1f1);
+            transcriptList.addView(empty);
+            updateTranscriptActions();
+            return;
+        }
+
+        for (TranscriptSection section : transcriptSections) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(10), dp(8), dp(10), dp(10));
+            row.setBackgroundColor(0xfff1f1f1);
+
+            section.selected = new CheckBox(this);
+            section.selected.setText(section.source.name + "  ["
+                    + formatTime(section.startMillis) + " - "
+                    + formatTime(section.endMillis) + "]");
+            section.selected.setChecked(true);
+            row.addView(section.selected);
+
+            section.editor = new EditText(this);
+            section.editor.setText(section.text);
+            section.editor.setTextSize(15);
+            section.editor.setGravity(Gravity.TOP);
+            section.editor.setMinLines(2);
+            section.editor.setHint("Edit this transcript section");
+            row.addView(section.editor, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            addSpaced(transcriptList, row, 6);
+        }
+        updateTranscriptActions();
+    }
+
+    private void updateTranscriptActions() {
+        boolean hasTranscript = !transcriptSections.isEmpty();
+        if (saveButton != null) {
+            saveButton.setEnabled(hasTranscript);
+        }
+        if (exportClipsButton != null) {
+            exportClipsButton.setEnabled(hasTranscript);
+        }
+    }
+
+    private String buildTranscriptText() {
+        StringBuilder text = new StringBuilder();
+        MediaItem currentSource = null;
+        for (TranscriptSection section : transcriptSections) {
+            if (currentSource != section.source) {
+                if (text.length() > 0) {
+                    text.append('\n');
+                }
+                text.append("=== ").append(section.source.name).append(" ===\n");
+                currentSource = section.source;
+            }
+            text.append('[')
+                    .append(formatTime(section.startMillis))
+                    .append(" - ")
+                    .append(formatTime(section.endMillis))
+                    .append("] ")
+                    .append(section.editor.getText().toString().trim())
+                    .append('\n');
+        }
+        return text.toString().trim();
+    }
+
+    private void exportSelectedClips() {
+        pendingClipExport.clear();
+        for (int i = 0; i < transcriptSections.size(); i++) {
+            TranscriptSection section = transcriptSections.get(i);
+            if (section.selected.isChecked()) {
+                pendingClipExport.add(new ClipRequest(
+                        i + 1, section.source, section.startMillis, section.endMillis));
+            }
+        }
+        if (pendingClipExport.isEmpty()) {
+            status.setText("Select at least one transcript section to export.");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/zip");
+        intent.putExtra(Intent.EXTRA_TITLE, "diarix-clips.zip");
+        startActivityForResult(intent, REQUEST_SAVE_CLIPS);
+    }
+
+    private void writeSelectedClips(Uri destination, List<ClipRequest> clips) {
+        if (clips.isEmpty()) {
+            return;
+        }
+        setBusy(true);
+        progressBar.setVisibility(View.VISIBLE);
+        progressBar.setProgress(0);
+        executor.execute(() -> {
+            List<File> temporaryPcmFiles = new ArrayList<>();
+            try {
+                OutputStream output = getContentResolver().openOutputStream(destination, "w");
+                if (output == null) {
+                    throw new IOException("Could not open the selected destination.");
+                }
+                try (ZipOutputStream zip = new ZipOutputStream(output)) {
+                    Map<Uri, List<ClipRequest>> clipsBySource = new LinkedHashMap<>();
+                    for (ClipRequest clip : clips) {
+                        clipsBySource.computeIfAbsent(
+                                clip.source.uri, unused -> new ArrayList<>()).add(clip);
+                    }
+
+                    int sourceIndex = 0;
+                    for (List<ClipRequest> sourceClips : clipsBySource.values()) {
+                        MediaItem source = sourceClips.get(0).source;
+                        File pcmFile = new File(
+                                getCacheDir(), "diarix-clips-" + UUID.randomUUID() + ".pcm");
+                        temporaryPcmFiles.add(pcmFile);
+                        int currentSource = ++sourceIndex;
+                        runOnUiThread(() -> status.setText(
+                                "Decoding audio for clips: " + source.name));
+                        MediaAudioDecoder.decodeToPcm16(this, source.uri, pcmFile, percent ->
+                                runOnUiThread(() -> progressBar.setProgress(
+                                        (currentSource - 1) * 100 / clipsBySource.size()
+                                                + percent / clipsBySource.size())));
+
+                        try (RandomAccessFile pcm = new RandomAccessFile(pcmFile, "r")) {
+                            long totalSamples = pcm.length() / 2;
+                            for (ClipRequest clip : sourceClips) {
+                                writeClipEntry(zip, pcm, totalSamples, clip);
+                            }
+                        }
+                    }
+                    zip.finish();
+                }
+                runOnUiThread(() -> {
+                    status.setText("Selected audio clips saved as a ZIP archive.");
+                    finishWork();
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    status.setText("Could not export audio clips: " + error.getMessage());
+                    finishWork();
+                });
+            } finally {
+                for (File file : temporaryPcmFiles) {
+                    if (file.exists() && !file.delete()) {
+                        android.util.Log.w("Diarix", "Could not remove temporary audio: "
+                                + file.getName());
+                    }
+                }
+            }
+        });
+    }
+
+    private void writeClipEntry(
+            ZipOutputStream zip,
+            RandomAccessFile pcm,
+            long totalSamples,
+            ClipRequest clip) throws IOException {
+        long startSample = Math.min(totalSamples,
+                clip.startMillis * SherpaTranscriber.SAMPLE_RATE / 1000);
+        long endSample = Math.min(totalSamples,
+                clip.endMillis * SherpaTranscriber.SAMPLE_RATE / 1000);
+        if (endSample <= startSample) {
+            throw new IOException("A selected section has no audio samples: "
+                    + clip.source.name);
+        }
+        long dataBytes = (endSample - startSample) * 2;
+        if (dataBytes > 0xffff_ffffL - 36) {
+            throw new IOException("A selected clip is too large for a WAV file.");
+        }
+
+        String baseName = clip.source.name.replaceAll("\\.[^.]*$", "")
+                .replaceAll("[^A-Za-z0-9._-]", "_");
+        if (baseName.isEmpty()) {
+            baseName = "audio";
+        }
+        if (baseName.length() > 80) {
+            baseName = baseName.substring(0, 80);
+        }
+        String timestamp = formatTime(clip.startMillis)
+                .replace(':', '-').replace('.', '_');
+        zip.putNextEntry(new ZipEntry(String.format(
+                Locale.ROOT, "%s-section-%03d-%s.wav", baseName, clip.index, timestamp)));
+        writeWavHeader(zip, dataBytes);
+
+        pcm.seek(startSample * 2);
+        byte[] buffer = new byte[32 * 1024];
+        long remaining = dataBytes;
+        while (remaining > 0) {
+            int count = pcm.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+            if (count < 0) {
+                throw new IOException("Decoded audio ended before the selected clip.");
+            }
+            zip.write(buffer, 0, count);
+            remaining -= count;
+        }
+        zip.closeEntry();
+    }
+
+    private void writeWavHeader(OutputStream output, long dataBytes) throws IOException {
+        output.write(new byte[]{'R', 'I', 'F', 'F'});
+        writeLittleEndianInt(output, (int) (36 + dataBytes));
+        output.write(new byte[]{'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+        writeLittleEndianInt(output, 16);
+        writeLittleEndianShort(output, 1);
+        writeLittleEndianShort(output, 1);
+        writeLittleEndianInt(output, SherpaTranscriber.SAMPLE_RATE);
+        writeLittleEndianInt(output, SherpaTranscriber.SAMPLE_RATE * 2);
+        writeLittleEndianShort(output, 2);
+        writeLittleEndianShort(output, 16);
+        output.write(new byte[]{'d', 'a', 't', 'a'});
+        writeLittleEndianInt(output, (int) dataBytes);
+    }
+
+    private void writeLittleEndianInt(OutputStream output, int value) throws IOException {
+        output.write(value & 0xff);
+        output.write((value >>> 8) & 0xff);
+        output.write((value >>> 16) & 0xff);
+        output.write((value >>> 24) & 0xff);
+    }
+
+    private void writeLittleEndianShort(OutputStream output, int value) throws IOException {
+        output.write(value & 0xff);
+        output.write((value >>> 8) & 0xff);
     }
 
     private void setBusy(boolean busy) {
@@ -601,7 +835,8 @@ public final class MainActivity extends Activity {
         modelSpinner.setEnabled(!busy);
         languageSpinner.setEnabled(!busy);
         transcribeButton.setEnabled(!busy);
-        saveButton.setEnabled(!busy && !transcriptText.isEmpty());
+        saveButton.setEnabled(!busy && !transcriptSections.isEmpty());
+        exportClipsButton.setEnabled(!busy && !transcriptSections.isEmpty());
     }
 
     private void finishWork() {
@@ -631,11 +866,14 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private String formatTime(long totalSeconds) {
+    private String formatTime(long totalMillis) {
+        long totalSeconds = totalMillis / 1000;
         long hours = totalSeconds / 3600;
         long minutes = (totalSeconds % 3600) / 60;
         long seconds = totalSeconds % 60;
-        return String.format(java.util.Locale.ROOT, "%02d:%02d:%02d", hours, minutes, seconds);
+        long millis = totalMillis % 1000;
+        return String.format(
+                java.util.Locale.ROOT, "%02d:%02d:%02d.%03d", hours, minutes, seconds, millis);
     }
 
     private void addSpaced(LinearLayout parent, View child, int topDp) {
@@ -662,6 +900,36 @@ public final class MainActivity extends Activity {
         MediaItem(Uri uri, String name) {
             this.uri = uri;
             this.name = name;
+        }
+    }
+
+    private static final class TranscriptSection {
+        final MediaItem source;
+        final long startMillis;
+        final long endMillis;
+        final String text;
+        CheckBox selected;
+        EditText editor;
+
+        TranscriptSection(MediaItem source, long startMillis, long endMillis, String text) {
+            this.source = source;
+            this.startMillis = startMillis;
+            this.endMillis = endMillis;
+            this.text = text;
+        }
+    }
+
+    private static final class ClipRequest {
+        final int index;
+        final MediaItem source;
+        final long startMillis;
+        final long endMillis;
+
+        ClipRequest(int index, MediaItem source, long startMillis, long endMillis) {
+            this.index = index;
+            this.source = source;
+            this.startMillis = startMillis;
+            this.endMillis = endMillis;
         }
     }
 }
