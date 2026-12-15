@@ -32,6 +32,25 @@ final class EpubSplitter {
 
     private EpubSplitter() {}
 
+    static List<String> chapterTexts(byte[] source) throws IOException {
+        Map<String, byte[]> files = readArchive(source);
+        byte[] container = files.get("META-INF/container.xml");
+        if (container == null) throw new IOException("Invalid EPUB: META-INF/container.xml was not found.");
+        String packagePath = readPackagePath(container);
+        byte[] packageXml = files.get(packagePath);
+        if (packageXml == null) throw new IOException("Invalid EPUB: the package document was not found.");
+        Book book = readBook(packageXml, packagePath);
+        List<Document> chapters = orderedChapters(book);
+        if (chapters.isEmpty()) throw new IOException("No chapters were found in the EPUB reading order.");
+        List<String> texts = new ArrayList<>();
+        for (Document chapter : chapters) {
+            byte[] content = files.get(chapter.item.path);
+            if (content == null) throw new IOException("EPUB chapter was not found: " + chapter.item.href);
+            texts.add(DocumentConverter.htmlToText(new String(content, StandardCharsets.UTF_8)));
+        }
+        return texts;
+    }
+
     static void split(byte[] source, String rangeSpec, String stem, ZipOutputStream output) throws IOException {
         Map<String, byte[]> files = readArchive(source);
         byte[] mimeType = files.get("mimetype");

@@ -15,6 +15,7 @@ import android.view.inputmethod.EditorInfo;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -37,6 +38,13 @@ public final class MainActivity extends Activity {
     private String sourceName;
     private Spinner actionSpinner;
     private Spinner targetSpinner;
+    private Spinner aiProviderSpinner;
+    private Spinner tocDepthSpinner;
+    private LinearLayout aiOptions;
+    private TextView tocDepthLabel;
+    private EditText apiKeyInput;
+    private EditText modelInput;
+    private CheckBox aiDisclosureCheck;
     private TextView targetLabel;
     private EditText rangesInput;
     private TextView rangesHint;
@@ -87,7 +95,7 @@ public final class MainActivity extends Activity {
         actionSpinner = new Spinner(this);
         ArrayAdapter<String> actions = new ArrayAdapter<>(
                 this, android.R.layout.simple_spinner_item,
-                new String[]{"Convert", "Split into parts"});
+                new String[]{"Convert", "Split into parts", "Smart split (AI)", "Generate TOC (AI)"});
         actions.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         actionSpinner.setAdapter(actions);
         page.addView(actionSpinner);
@@ -117,6 +125,71 @@ public final class MainActivity extends Activity {
         targetSpinner.setAdapter(formats);
         page.addView(targetSpinner);
 
+        aiOptions = new LinearLayout(this);
+        aiOptions.setOrientation(LinearLayout.VERTICAL);
+        addSpaced(page, aiOptions, 18);
+
+        TextView aiNotice = new TextView(this);
+        aiNotice.setText("AI features send extracted document text or a page/chapter outline to the provider you choose. Your API key is used for this request only and is not saved.");
+        aiNotice.setTextSize(13);
+        addSpaced(aiOptions, aiNotice, 0);
+
+        TextView providerLabel = new TextView(this);
+        providerLabel.setText("AI provider");
+        providerLabel.setTextSize(14);
+        addSpaced(aiOptions, providerLabel, 8);
+
+        aiProviderSpinner = new Spinner(this);
+        ArrayAdapter<String> providers = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item,
+                new String[]{"Gemini (Google)", "Claude (Anthropic)"});
+        providers.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        aiProviderSpinner.setAdapter(providers);
+        aiOptions.addView(aiProviderSpinner);
+
+        TextView keyLabel = new TextView(this);
+        keyLabel.setText("API key (required for AI)");
+        keyLabel.setTextSize(14);
+        addSpaced(aiOptions, keyLabel, 8);
+
+        apiKeyInput = new EditText(this);
+        apiKeyInput.setSingleLine(true);
+        apiKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        apiKeyInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        apiKeyInput.setHint("Paste provider API key");
+        apiKeyInput.setSaveEnabled(false);
+        apiKeyInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        addSpaced(aiOptions, apiKeyInput, 4);
+
+        TextView modelLabel = new TextView(this);
+        modelLabel.setText("Model override (optional)");
+        modelLabel.setTextSize(14);
+        addSpaced(aiOptions, modelLabel, 8);
+
+        modelInput = new EditText(this);
+        modelInput.setSingleLine(true);
+        modelInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        modelInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        modelInput.setHint("Use provider default");
+        addSpaced(aiOptions, modelInput, 4);
+
+        aiDisclosureCheck = new CheckBox(this);
+        aiDisclosureCheck.setText("I understand document text will be sent to this AI provider.");
+        addSpaced(aiOptions, aiDisclosureCheck, 8);
+
+        tocDepthLabel = new TextView(this);
+        tocDepthLabel.setText("TOC detail");
+        tocDepthLabel.setTextSize(14);
+        addSpaced(aiOptions, tocDepthLabel, 8);
+
+        tocDepthSpinner = new Spinner(this);
+        ArrayAdapter<String> depths = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item,
+                new String[]{"Detailed", "Extremely detailed", "Concise"});
+        depths.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        tocDepthSpinner.setAdapter(depths);
+        aiOptions.addView(tocDepthSpinner);
+
         actionButton = new Button(this);
         actionButton.setText("Convert and save");
         actionButton.setOnClickListener(view -> chooseDestination());
@@ -127,7 +200,7 @@ public final class MainActivity extends Activity {
         addSpaced(page, statusLabel, 8);
 
         TextView supported = new TextView(this);
-        supported.setText("Input: PDF, DOCX, MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: PDF, DOCX, EPUB, HTML, Markdown and TXT. Scanned PDF pages are OCR'd locally.");
+        supported.setText("Input: PDF, DOCX, MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: PDF, DOCX, EPUB, HTML, Markdown and TXT. Scanned PDF pages are OCR'd locally. AI tools require internet and a provider key.");
         supported.setTextSize(13);
         addSpaced(page, supported, 24);
 
@@ -159,7 +232,9 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        boolean splitting = actionSpinner.getSelectedItemPosition() == 1;
+        int action = actionSpinner.getSelectedItemPosition();
+        boolean splitting = action == 1;
+        boolean aiOperation = action == 2 || action == 3;
         if (splitting && !DocumentConverter.supportsSplitting(sourceName)) {
             statusLabel.setText("Splitting is supported for PDF, EPUB, DOCX, TXT, Markdown and HTML.");
             return;
@@ -168,8 +243,18 @@ public final class MainActivity extends Activity {
             statusLabel.setText("Enter page, chapter, or section ranges first.");
             return;
         }
-        String format = splitting ? "zip" : selectedFormat();
-        String filename = DocumentConverter.outputName(sourceName, format);
+        if (aiOperation && apiKeyInput.getText().toString().trim().isEmpty()) {
+            statusLabel.setText("Enter an API key to use AI features.");
+            return;
+        }
+        if (aiOperation && !aiDisclosureCheck.isChecked()) {
+            statusLabel.setText("Confirm that document text may be sent to the selected AI provider.");
+            return;
+        }
+        String format = splitting || action == 2 ? "zip" : action == 3 ? "md" : selectedFormat();
+        String filename = action == 3
+                ? DocumentConverter.tocOutputName(sourceName)
+                : DocumentConverter.outputName(sourceName, format);
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType(DocumentConverter.mimeType(format));
@@ -190,28 +275,60 @@ public final class MainActivity extends Activity {
             updateActionControls();
         } else if (requestCode == REQUEST_SAVE) {
             Uri destination = data.getData();
-            boolean splitting = actionSpinner.getSelectedItemPosition() == 1;
-            String format = splitting ? "zip" : selectedFormat();
+            int action = actionSpinner.getSelectedItemPosition();
+            boolean manualSplit = action == 1;
+            boolean aiSplit = action == 2;
+            boolean aiToc = action == 3;
+            boolean aiOperation = aiSplit || aiToc;
+            String format = manualSplit || aiSplit ? "zip" : aiToc ? "md" : selectedFormat();
+            String target = aiSplit ? selectedFormat() : format;
             String rangeSpec = rangesInput.getText().toString();
+            String provider = selectedAiProvider();
+            String apiKey = aiOperation ? apiKeyInput.getText().toString() : "";
+            String model = aiOperation ? modelInput.getText().toString().trim() : "";
+            String depth = selectedTocDepth();
             Uri inputUri = sourceUri;
             String inputName = sourceName;
-            statusLabel.setText(splitting ? "Splitting..." : "Converting...");
+            statusLabel.setText(aiOperation ? "Contacting AI provider..."
+                    : manualSplit ? "Splitting..." : "Converting...");
+            actionButton.setEnabled(false);
             executor.execute(() -> {
                 try (InputStream input = getContentResolver().openInputStream(inputUri);
                      OutputStream output = getContentResolver().openOutputStream(destination, "w")) {
                     if (input == null || output == null) {
                         throw new IllegalStateException("Could not open the selected document or destination.");
                     }
-                    if (splitting) {
+                    boolean truncated = false;
+                    if (manualSplit) {
                         DocumentConverter.split(input, inputName, rangeSpec, output);
+                    } else if (aiSplit) {
+                        truncated = DocumentConverter.splitSmart(
+                                input, inputName, provider, apiKey, model, target, output);
+                    } else if (aiToc) {
+                        truncated = DocumentConverter.generateAiToc(
+                                input, inputName, provider, apiKey, model, depth, output);
                     } else {
-                        DocumentConverter.convert(input, inputName, format, output);
+                        DocumentConverter.convert(input, inputName, target, output);
                     }
-                    runOnUiThread(() -> statusLabel.setText("Saved " + DocumentConverter.outputName(inputName, format)));
+                    String savedFile = action == 3
+                            ? DocumentConverter.tocOutputName(inputName)
+                            : DocumentConverter.outputName(inputName, format);
+                    String suffix = truncated ? " (AI input was shortened to fit its size limit)." : "";
+                    runOnUiThread(() -> {
+                        statusLabel.setText("Saved " + savedFile + suffix);
+                        if (aiOperation) apiKeyInput.setText("");
+                        aiDisclosureCheck.setChecked(false);
+                        actionButton.setEnabled(true);
+                    });
                 } catch (Exception error) {
                     String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
-                    String failure = splitting ? "Splitting failed: " : "Conversion failed: ";
-                    runOnUiThread(() -> statusLabel.setText(failure + message));
+                    String failure = aiToc ? "AI TOC failed: "
+                            : aiSplit || manualSplit ? "Splitting failed: " : "Conversion failed: ";
+                    runOnUiThread(() -> {
+                        statusLabel.setText(failure + message);
+                        if (aiOperation) apiKeyInput.setText("");
+                        actionButton.setEnabled(true);
+                    });
                 }
             });
         }
@@ -242,13 +359,36 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private String selectedAiProvider() {
+        return aiProviderSpinner.getSelectedItemPosition() == 1 ? "claude" : "gemini";
+    }
+
+    private String selectedTocDepth() {
+        switch (tocDepthSpinner.getSelectedItemPosition()) {
+            case 1: return "extremely detailed and exhaustive, with sub-subsections and key topics per section";
+            case 2: return "concise, top-level only";
+            default: return "detailed, with subsections and key topics";
+        }
+    }
+
     private void updateActionControls() {
-        boolean splitting = actionSpinner.getSelectedItemPosition() == 1;
-        targetLabel.setVisibility(splitting ? View.GONE : View.VISIBLE);
-        targetSpinner.setVisibility(splitting ? View.GONE : View.VISIBLE);
-        rangesInput.setVisibility(splitting ? View.VISIBLE : View.GONE);
-        rangesHint.setVisibility(splitting ? View.VISIBLE : View.GONE);
-        actionButton.setText(splitting ? "Split and save ZIP" : "Convert and save");
+        int action = actionSpinner.getSelectedItemPosition();
+        boolean manualSplit = action == 1;
+        boolean aiSplit = action == 2;
+        boolean aiToc = action == 3;
+        boolean aiOperation = aiSplit || aiToc;
+        boolean showTarget = !manualSplit && !aiToc;
+        targetLabel.setVisibility(showTarget ? View.VISIBLE : View.GONE);
+        targetLabel.setText(aiSplit ? "Output format for each chapter" : "Convert to");
+        targetSpinner.setVisibility(showTarget ? View.VISIBLE : View.GONE);
+        rangesInput.setVisibility(manualSplit ? View.VISIBLE : View.GONE);
+        rangesHint.setVisibility(manualSplit ? View.VISIBLE : View.GONE);
+        aiOptions.setVisibility(aiOperation ? View.VISIBLE : View.GONE);
+        tocDepthLabel.setVisibility(aiToc ? View.VISIBLE : View.GONE);
+        tocDepthSpinner.setVisibility(aiToc ? View.VISIBLE : View.GONE);
+        actionButton.setText(manualSplit ? "Split and save ZIP"
+                : aiSplit ? "Analyze and save ZIP"
+                : aiToc ? "Generate and save TOC" : "Convert and save");
         String extension = sourceName == null ? "" : sourceName.substring(sourceName.lastIndexOf('.') + 1)
                 .toLowerCase(java.util.Locale.ROOT);
         if (extension.equals("pdf")) {

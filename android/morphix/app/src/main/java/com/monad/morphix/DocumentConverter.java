@@ -2,6 +2,7 @@ package com.monad.morphix;
 
 import com.tom_roush.pdfbox.pdmodel.PDDocument;
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException;
+import com.tom_roush.pdfbox.io.MemoryUsageSetting;
 
 import android.graphics.Paint;
 import android.graphics.Bitmap;
@@ -15,7 +16,12 @@ import android.text.TextPaint;
 import android.util.Base64;
 import android.util.Xml;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -39,6 +45,12 @@ import java.util.zip.ZipOutputStream;
 final class DocumentConverter {
     private static final int MAX_INPUT_BYTES = 150 * 1024 * 1024;
     private static final int MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
+    private static final int AI_SPLIT_MAX_CHARS = 40_000;
+    private static final int AI_TOC_MAX_CHARS = 100_000;
+    private static final String AI_SYSTEM_PROMPT =
+            "You analyze document structure and follow the requested output schema exactly.";
+    private static final String TOC_SYSTEM_PROMPT =
+            "You are an expert technical editor who writes exceptionally detailed, well-organized tables of contents in Markdown.";
 
     private DocumentConverter() {}
 
@@ -92,8 +104,78 @@ final class DocumentConverter {
         }
     }
 
+    static boolean generateAiToc(
+            InputStream input, String inputName, String provider, String apiKey, String model,
+            String depth, OutputStream output) throws IOException {
+        byte[] source = readLimited(input, MAX_INPUT_BYTES);
+        AiContent content = readAiContent(source, extension(inputName));
+        String fullText = content.fullText();
+        if (fullText.trim().isEmpty()) throw new IOException("No readable text was found for TOC generation.");
+        TruncatedText bounded = truncate(fullText, AI_TOC_MAX_CHARS);
+        String prompt = "Create an extremely " + depth
+                + " table of contents for the document below. Use nested Markdown headings or bullets "
+                + "that reflect its actual structure, including sub-points and key ideas where evident. "
+                + "Respond with the table of contents only, in Markdown.\n\nDOCUMENT:\n"
+                + bounded.text;
+        String toc = AiProviderClient.complete(
+                provider, model, apiKey, TOC_SYSTEM_PROMPT, prompt, 4000, 0.3f, false);
+        output.write(toc.getBytes(StandardCharsets.UTF_8));
+        return bounded.truncated;
+    }
+
+    static boolean splitSmart(
+            InputStream input, String inputName, String provider, String apiKey, String model,
+            String target, OutputStream output) throws IOException {
+        byte[] source = readLimited(input, MAX_INPUT_BYTES);
+        String extension = extension(inputName);
+        if (!isAiInputSupported(extension)) {
+            throw new IOException("AI operations support PDF, DOCX, MOBI/PRC, EPUB, TXT, Markdown and HTML.");
+        }
+        if (!isOutputSupported(target)) throw new IOException("Unsupported chapter output format: ." + target);
+        AiContent content = readAiContent(source, extension);
+        if (content.units.size() < 2) throw new IOException("Document is too short to split into chapters.");
+
+        TruncatedText outline = truncate(content.outline(), AI_SPLIT_MAX_CHARS);
+        String prompt = "The following " + content.unitKind + " units are numbered from 0. "
+                + "Identify natural chapter and major-section boundaries. Return only valid JSON in this form: "
+                + "{\"sections\":[{\"title\":\"string\",\"start_unit\":0},...]}. "
+                + "The first section must start at unit 0. Start indices must be strictly increasing "
+                + "integers from 0 to " + (content.units.size() - 1)
+                + ". Each section extends until the unit before the next section, and the final section "
+                + "extends to the end. Prefer chapter boundaries; do not make a section for every paragraph.\n\n"
+                + "OUTLINE:\n" + outline.text;
+        String response = AiProviderClient.complete(
+                provider, model, apiKey, AI_SYSTEM_PROMPT, prompt, 4000, 0.1f, true);
+        List<AiSection> sections = parseAiSections(response, content.units.size());
+        List<Range> ranges = sectionRanges(sections, content.units.size());
+        String stem = baseName(inputName);
+        String rangeSpec = rangeSpec(ranges);
+        ZipOutputStream archive = new ZipOutputStream(output, StandardCharsets.UTF_8);
+        if (extension.equals("pdf") && target.equals("pdf")) {
+            splitPdf(source, rangeSpec, stem, archive);
+        } else if (extension.equals("epub") && target.equals("epub")) {
+            EpubSplitter.split(source, rangeSpec, stem, archive);
+        } else {
+            for (int i = 0; i < ranges.size(); i++) {
+                Range range = ranges.get(i);
+                List<Block> blocks = content.blocksFor(range.first, range.last);
+                String filename = aiPartName(stem, i + 1, sections.get(i).title, target);
+                archive.putNextEntry(new ZipEntry(filename));
+                writeOutputDocument(blocks, target, sections.get(i).title, archive);
+                archive.closeEntry();
+            }
+        }
+        archive.finish();
+        archive.flush();
+        return outline.truncated;
+    }
+
     static String outputName(String source, String target) {
         return baseName(source) + "." + target;
+    }
+
+    static String tocOutputName(String source) {
+        return baseName(source) + "_TOC.md";
     }
 
     static boolean supportsSplitting(String inputName) {
@@ -164,26 +246,35 @@ final class DocumentConverter {
 
     private static void splitPdf(byte[] bytes, String rangeSpec, String stem, ZipOutputStream archive)
             throws IOException {
-        try (PDDocument source = PDDocument.load(new java.io.ByteArrayInputStream(bytes))) {
-            List<Range> ranges = parseRanges(rangeSpec, source.getNumberOfPages());
-            for (int i = 0; i < ranges.size(); i++) {
-                Range range = ranges.get(i);
-                archive.putNextEntry(new ZipEntry(partName(stem, i + 1, "pdf")));
-                try (PDDocument part = new PDDocument()) {
-                    for (int page = range.first; page <= range.last; page++) {
-                        part.importPage(source.getPage(page));
-                    }
-                    part.save(new FilterOutputStream(archive) {
-                        @Override
-                        public void close() throws IOException {
-                            flush();
+        File temporaryPdf = File.createTempFile("morphix-split-", ".pdf");
+        try {
+            try (FileOutputStream fileOutput = new FileOutputStream(temporaryPdf)) {
+                fileOutput.write(bytes);
+            }
+            try (PDDocument source = PDDocument.load(
+                    temporaryPdf, MemoryUsageSetting.setupTempFileOnly())) {
+                List<Range> ranges = parseRanges(rangeSpec, source.getNumberOfPages());
+                for (int i = 0; i < ranges.size(); i++) {
+                    Range range = ranges.get(i);
+                    archive.putNextEntry(new ZipEntry(partName(stem, i + 1, "pdf")));
+                    try (PDDocument part = new PDDocument()) {
+                        for (int page = range.first; page <= range.last; page++) {
+                            part.importPage(source.getPage(page));
                         }
-                    });
+                        part.save(new FilterOutputStream(archive) {
+                            @Override
+                            public void close() throws IOException {
+                                flush();
+                            }
+                        });
+                    }
+                    archive.closeEntry();
                 }
-                archive.closeEntry();
             }
         } catch (InvalidPasswordException error) {
             throw new IOException("Password-protected PDFs cannot be split.", error);
+        } finally {
+            if (!temporaryPdf.delete()) temporaryPdf.deleteOnExit();
         }
     }
 
@@ -284,6 +375,159 @@ final class DocumentConverter {
 
     private static String readPdf(byte[] bytes) throws IOException {
         return PdfOcrReader.read(bytes);
+    }
+
+    private static AiContent readAiContent(byte[] source, String extension) throws IOException {
+        List<AiUnit> units = new ArrayList<>();
+        if (extension.equals("pdf")) {
+            for (String page : PdfOcrReader.readPages(source)) {
+                units.add(new AiUnit(page, null));
+            }
+            return new AiContent(units, "page");
+        }
+        if (extension.equals("epub")) {
+            for (String chapter : EpubSplitter.chapterTexts(source)) {
+                units.add(new AiUnit(chapter, null));
+            }
+            return new AiContent(units, "chapter");
+        }
+
+        List<Block> blocks;
+        if (extension.equals("docx")) {
+            blocks = readDocx(source);
+        } else if (extension.equals("mobi") || extension.equals("prc")) {
+            blocks = parseBlocks(MobiReader.read(source).text);
+        } else if (extension.equals("txt") || extension.equals("md") || extension.equals("markdown")) {
+            blocks = parseBlocks(new String(source, StandardCharsets.UTF_8));
+        } else if (extension.equals("html") || extension.equals("htm")) {
+            blocks = parseBlocks(htmlToText(new String(source, StandardCharsets.UTF_8)));
+        } else {
+            throw new IOException("AI operations do not support this input format.");
+        }
+        for (Block block : blocks) units.add(new AiUnit(blockOutlineText(block), block));
+        return new AiContent(units, "block");
+    }
+
+    private static boolean isAiInputSupported(String extension) {
+        return extension.equals("pdf") || extension.equals("docx") || extension.equals("mobi")
+                || extension.equals("prc") || extension.equals("epub") || extension.equals("txt")
+                || extension.equals("md") || extension.equals("markdown")
+                || extension.equals("html") || extension.equals("htm");
+    }
+
+    private static boolean isOutputSupported(String target) {
+        return target.equals("pdf") || target.equals("docx") || target.equals("epub")
+                || target.equals("html") || target.equals("md") || target.equals("txt");
+    }
+
+    private static String blockOutlineText(Block block) {
+        if (block.isImage()) return "[Image: " + block.imageAlt + "]";
+        if (block.isTable()) {
+            StringBuilder table = new StringBuilder("[Table] ");
+            for (List<String> row : block.tableRows) {
+                if (table.length() > 8) table.append(" | ");
+                table.append(String.join(" / ", row));
+            }
+            return table.toString();
+        }
+        if (block.level > 0) {
+            StringBuilder heading = new StringBuilder();
+            for (int i = 0; i < block.level; i++) heading.append('#');
+            return heading.append(' ').append(block.text).toString();
+        }
+        return block.text;
+    }
+
+    private static List<AiSection> parseAiSections(String response, int totalUnits) throws IOException {
+        String text = response.trim().replaceFirst("^```(?:json)?\\s*", "").replaceFirst("\\s*```$", "");
+        JSONObject data;
+        try {
+            data = new JSONObject(text);
+        } catch (JSONException error) {
+            int start = text.indexOf('{');
+            int end = text.lastIndexOf('}');
+            if (start < 0 || end <= start) throw new IOException("The AI response was not valid JSON.", error);
+            try {
+                data = new JSONObject(text.substring(start, end + 1));
+            } catch (JSONException nested) {
+                throw new IOException("The AI response contained malformed JSON.", nested);
+            }
+        }
+        JSONArray values = data.optJSONArray("sections");
+        if (values == null) values = data.optJSONArray("chapters");
+        if (values == null || values.length() < 2) {
+            throw new IOException("The AI response did not contain at least two sections.");
+        }
+        List<AiSection> sections = new ArrayList<>();
+        int previous = -1;
+        for (int i = 0; i < values.length(); i++) {
+            JSONObject item = values.optJSONObject(i);
+            if (item == null) throw new IOException("The AI response contained an invalid section.");
+            Object rawStart = item.opt("start_unit");
+            if (!(rawStart instanceof Number)) {
+                throw new IOException("The AI response omitted a numeric start_unit.");
+            }
+            double number = ((Number) rawStart).doubleValue();
+            int start = (int) number;
+            if (number != start || start <= previous || start < 0 || start >= totalUnits) {
+                throw new IOException("The AI response contained invalid or unordered section boundaries.");
+            }
+            String title = item.optString("title", "").trim();
+            if (title.isEmpty()) title = "Part " + (i + 1);
+            sections.add(new AiSection(start, title.substring(0, Math.min(title.length(), 120))));
+            previous = start;
+        }
+        if (sections.get(0).startUnit != 0) {
+            throw new IOException("The first AI section must start at the beginning of the document.");
+        }
+        return sections;
+    }
+
+    private static List<Range> sectionRanges(List<AiSection> sections, int totalUnits) {
+        List<Range> ranges = new ArrayList<>();
+        for (int i = 0; i < sections.size(); i++) {
+            int first = sections.get(i).startUnit;
+            int last = i + 1 < sections.size() ? sections.get(i + 1).startUnit - 1 : totalUnits - 1;
+            ranges.add(new Range(first, last));
+        }
+        return ranges;
+    }
+
+    private static String rangeSpec(List<Range> ranges) {
+        StringBuilder specification = new StringBuilder();
+        for (Range range : ranges) {
+            if (specification.length() > 0) specification.append(',');
+            specification.append(range.first + 1);
+            if (range.last > range.first) specification.append('-').append(range.last + 1);
+        }
+        return specification.toString();
+    }
+
+    private static String aiPartName(String stem, int index, String title, String target) {
+        String suffix = title.replaceAll("[^A-Za-z0-9_-]+", "_")
+                .replaceAll("^_+|_+$", "");
+        if (suffix.length() > 64) suffix = suffix.substring(0, 64);
+        if (suffix.isEmpty()) suffix = "part";
+        return stem + "-part-" + String.format(Locale.ROOT, "%02d", index) + "-" + suffix + "." + target;
+    }
+
+    private static TruncatedText truncate(String text, int limit) {
+        if (text.length() <= limit) return new TruncatedText(text, false);
+        String marker = "\n...[truncated for length]";
+        return new TruncatedText(text.substring(0, Math.max(0, limit - marker.length())) + marker, true);
+    }
+
+    private static void writeOutputDocument(
+            List<Block> blocks, String target, String title, OutputStream output) throws IOException {
+        switch (target) {
+            case "pdf": writePdf(blocks, output); break;
+            case "docx": writeDocx(blocks, output); break;
+            case "epub": writeEpub(blocks, title, output); break;
+            case "html": output.write(renderHtml(blocks, title).getBytes(StandardCharsets.UTF_8)); break;
+            case "md": output.write(renderMarkdown(blocks).getBytes(StandardCharsets.UTF_8)); break;
+            case "txt": output.write(renderText(blocks).getBytes(StandardCharsets.UTF_8)); break;
+            default: throw new IOException("Unsupported output format: ." + target);
+        }
     }
 
     private static List<Block> readDocx(byte[] bytes) throws IOException {
@@ -515,6 +759,85 @@ final class DocumentConverter {
         if (paragraph.length() > 0) {
             blocks.add(new Block(0, paragraph.toString()));
             paragraph.setLength(0);
+        }
+    }
+
+    private static final class AiUnit {
+        final String text;
+        final Block block;
+
+        AiUnit(String text, Block block) {
+            this.text = text;
+            this.block = block;
+        }
+    }
+
+    private static final class AiContent {
+        final List<AiUnit> units;
+        final String unitKind;
+
+        AiContent(List<AiUnit> units, String unitKind) {
+            this.units = units;
+            this.unitKind = unitKind;
+        }
+
+        String outline() {
+            StringBuilder result = new StringBuilder();
+            for (int i = 0; i < units.size(); i++) {
+                if (result.length() > 0) result.append('\n');
+                String text = units.get(i).block == null
+                        ? unitKind + " " + (i + 1) + ": " + units.get(i).text
+                        : units.get(i).text;
+                text = text.replaceAll("\\s+", " ").trim();
+                if (text.length() > 220) text = text.substring(0, 220) + "...";
+                result.append('[').append(i).append("] ").append(text);
+            }
+            return result.toString();
+        }
+
+        String fullText() {
+            StringBuilder result = new StringBuilder();
+            for (int i = 0; i < units.size(); i++) {
+                AiUnit unit = units.get(i);
+                if (result.length() > 0) result.append("\n\n");
+                if (unit.block != null) {
+                    result.append(blockOutlineText(unit.block));
+                } else {
+                    result.append(unitKind.equals("page") ? "[Page " : "[Chapter ")
+                            .append(i + 1).append("]\n").append(unit.text);
+                }
+            }
+            return result.toString();
+        }
+
+        List<Block> blocksFor(int first, int last) {
+            List<Block> result = new ArrayList<>();
+            for (int i = first; i <= last; i++) {
+                AiUnit unit = units.get(i);
+                if (unit.block != null) result.add(unit.block);
+                else result.addAll(parseBlocks(unit.text));
+            }
+            return result;
+        }
+    }
+
+    private static final class AiSection {
+        final int startUnit;
+        final String title;
+
+        AiSection(int startUnit, String title) {
+            this.startUnit = startUnit;
+            this.title = title;
+        }
+    }
+
+    private static final class TruncatedText {
+        final String text;
+        final boolean truncated;
+
+        TruncatedText(String text, boolean truncated) {
+            this.text = text;
+            this.truncated = truncated;
         }
     }
 

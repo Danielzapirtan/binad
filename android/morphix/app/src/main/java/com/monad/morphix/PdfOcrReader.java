@@ -10,11 +10,11 @@ import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.text.TextRecognition;
 import com.google.mlkit.vision.text.TextRecognizer;
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
+import com.tom_roush.pdfbox.io.MemoryUsageSetting;
 import com.tom_roush.pdfbox.pdmodel.PDDocument;
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import com.tom_roush.pdfbox.text.PDFTextStripper;
 
-import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -27,43 +27,56 @@ final class PdfOcrReader {
     private PdfOcrReader() {}
 
     static String read(byte[] bytes) throws IOException {
+        StringBuilder text = new StringBuilder();
+        for (String page : readPages(bytes)) {
+            if (page.isEmpty()) continue;
+            if (text.length() > 0) text.append("\n\n");
+            text.append(page);
+        }
+        return text.toString();
+    }
+
+    static java.util.List<String> readPages(byte[] bytes) throws IOException {
         File temporaryPdf = null;
         ParcelFileDescriptor descriptor = null;
         PdfRenderer renderer = null;
         TextRecognizer recognizer = null;
-        try (PDDocument document = PDDocument.load(new ByteArrayInputStream(bytes))) {
-            StringBuilder result = new StringBuilder();
-            PDFTextStripper stripper = new PDFTextStripper();
-            stripper.setSortByPosition(true);
-            stripper.setPageEnd("");
+        try {
+            temporaryPdf = File.createTempFile("morphix-pdf-", ".pdf");
+            try (FileOutputStream fileOutput = new FileOutputStream(temporaryPdf)) {
+                fileOutput.write(bytes);
+            }
+            try (PDDocument document = PDDocument.load(
+                    temporaryPdf, MemoryUsageSetting.setupTempFileOnly())) {
+                java.util.List<String> pages = new java.util.ArrayList<>();
+                PDFTextStripper stripper = new PDFTextStripper();
+                stripper.setSortByPosition(true);
+                stripper.setPageEnd("");
 
-            for (int pageIndex = 0; pageIndex < document.getNumberOfPages(); pageIndex++) {
-                stripper.setStartPage(pageIndex + 1);
-                stripper.setEndPage(pageIndex + 1);
-                String pageText = stripper.getText(document).trim();
-                if (pageText.isEmpty()) {
-                    if (renderer == null) {
-                        temporaryPdf = File.createTempFile("morphix-ocr-", ".pdf");
-                        try (FileOutputStream fileOutput = new FileOutputStream(temporaryPdf)) {
-                            fileOutput.write(bytes);
+                for (int pageIndex = 0; pageIndex < document.getNumberOfPages(); pageIndex++) {
+                    stripper.setStartPage(pageIndex + 1);
+                    stripper.setEndPage(pageIndex + 1);
+                    String pageText = stripper.getText(document).trim();
+                    if (pageText.isEmpty()) {
+                        if (renderer == null) {
+                            descriptor = ParcelFileDescriptor.open(
+                                    temporaryPdf, ParcelFileDescriptor.MODE_READ_ONLY);
+                            renderer = new PdfRenderer(descriptor);
                         }
-                        descriptor = ParcelFileDescriptor.open(temporaryPdf, ParcelFileDescriptor.MODE_READ_ONLY);
-                        renderer = new PdfRenderer(descriptor);
+                        if (recognizer == null) {
+                            recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+                        }
+                        pageText = recognizePage(renderer, recognizer, pageIndex);
                     }
-                    if (recognizer == null) {
-                        recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
-                    }
-                    pageText = recognizePage(renderer, recognizer, pageIndex);
+                    pages.add(pageText);
                 }
-                if (!pageText.isEmpty()) {
-                    if (result.length() > 0) result.append("\n\n");
-                    result.append(pageText);
+                boolean hasText = false;
+                for (String page : pages) hasText |= !page.isEmpty();
+                if (!hasText) {
+                    throw new IOException("No readable text was found in the PDF, including by OCR.");
                 }
+                return pages;
             }
-            if (result.length() == 0) {
-                throw new IOException("No readable text was found in the PDF, including by OCR.");
-            }
-            return result.toString();
         } catch (InvalidPasswordException error) {
             throw new IOException("Password-protected PDFs cannot be converted.", error);
         } finally {
