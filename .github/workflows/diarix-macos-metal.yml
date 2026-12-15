@@ -1,0 +1,60 @@
+name: Diarix macOS Metal
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/diarix-macos-metal.yml"
+      - "desktop/diarix/**"
+  pull_request:
+    paths:
+      - ".github/workflows/diarix-macos-metal.yml"
+      - "desktop/diarix/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-metal-smoke:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: desktop/diarix
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/diarix/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install FFmpeg
+        run: brew install ffmpeg
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Prepare short speech sample
+        run: |
+          say -o "$RUNNER_TEMP/diarix-metal-smoke.aiff" "Hello from an Apple Silicon Metal test."
+          ffmpeg -nostdin -v error -i "$RUNNER_TEMP/diarix-metal-smoke.aiff" \
+            -ac 1 -ar 16000 -c:a pcm_s16le "$RUNNER_TEMP/diarix-metal-smoke.wav"
+      - name: Download and verify Tiny model
+        run: |
+          curl --fail --location --retry 3 \
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin" \
+            --output "$RUNNER_TEMP/ggml-tiny.bin"
+          echo "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21  $RUNNER_TEMP/ggml-tiny.bin" \
+            | shasum -a 256 --check
+      - name: Run Metal transcription smoke test
+        run: |
+          cd src-tauri
+          cargo run --locked --release --example metal_smoke -- \
+            "$RUNNER_TEMP/ggml-tiny.bin" "$RUNNER_TEMP/diarix-metal-smoke.wav"
+      - name: Build Apple Silicon DMG
+        run: npm run tauri -- build --bundles dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diarix-macos-aarch64-dmg
+          path: desktop/diarix/src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 14
