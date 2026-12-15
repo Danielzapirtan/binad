@@ -4,6 +4,8 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument;
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException;
 import com.tom_roush.pdfbox.text.PDFTextStripper;
 
+import android.util.Xml;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -12,6 +14,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.xmlpull.v1.XmlPullParser;
+import org.xmlpull.v1.XmlPullParserException;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -28,10 +32,14 @@ final class DocumentConverter {
         byte[] source = readLimited(input, MAX_INPUT_BYTES);
         String title = baseName(inputName);
         String text;
+        List<Block> blocks = null;
         if (extension.equals("mobi") || extension.equals("prc")) {
             MobiReader.Result book = MobiReader.read(source);
             text = book.text;
             if (!book.title.isEmpty()) title = book.title;
+        } else if (extension.equals("docx")) {
+            blocks = readDocx(source);
+            text = null;
         } else if (extension.equals("epub")) {
             text = readEpub(source);
         } else if (extension.equals("pdf")) {
@@ -44,7 +52,7 @@ final class DocumentConverter {
             throw new IOException("Unsupported input format: ." + extension);
         }
 
-        List<Block> blocks = parseBlocks(text);
+        if (blocks == null) blocks = parseBlocks(text);
         switch (target) {
             case "epub":
                 writeEpub(blocks, title, output);
@@ -94,7 +102,12 @@ final class DocumentConverter {
         int count;
         while ((count = input.read(buffer)) != -1) {
             total += count;
-            if (total > limit) throw new IOException("Input is larger than the 150 MB limit.");
+            if (total > limit) {
+                String message = limit == MAX_INPUT_BYTES
+                        ? "Input is larger than the 150 MB limit."
+                        : "Expanded document exceeds the 256 MB limit.";
+                throw new IOException(message);
+            }
             output.write(buffer, 0, count);
         }
         return output.toByteArray();
@@ -113,6 +126,50 @@ final class DocumentConverter {
         } catch (InvalidPasswordException error) {
             throw new IOException("Password-protected PDFs cannot be converted.", error);
         }
+    }
+
+    private static List<Block> readDocx(byte[] bytes) throws IOException {
+        byte[] documentXml = null;
+        try (ZipInputStream zip = new ZipInputStream(new java.io.ByteArrayInputStream(bytes))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                if (!entry.isDirectory() && entry.getName().equals("word/document.xml")) {
+                    documentXml = readLimited(zip, MAX_DECOMPRESSED_BYTES);
+                    break;
+                }
+                zip.closeEntry();
+            }
+        } catch (IllegalArgumentException error) {
+            throw new IOException("Invalid DOCX archive.", error);
+        }
+        if (documentXml == null) throw new IOException("Invalid DOCX: document content was not found.");
+
+        DocxContentHandler handler = new DocxContentHandler();
+        try {
+            XmlPullParser parser = Xml.newPullParser();
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false);
+            parser.setInput(new java.io.ByteArrayInputStream(documentXml), null);
+            int event;
+            while ((event = parser.next()) != XmlPullParser.END_DOCUMENT) {
+                if (event == XmlPullParser.TEXT) {
+                    handler.characters(parser.getText());
+                    continue;
+                }
+                String name = parser.getName();
+                if (name == null) continue;
+                if (event == XmlPullParser.START_TAG) {
+                    String value = parser.getAttributeValue(
+                            "http://schemas.openxmlformats.org/wordprocessingml/2006/main", "val");
+                    handler.startElement(name, value);
+                } else if (event == XmlPullParser.END_TAG) {
+                    handler.endElement(name);
+                }
+            }
+        } catch (XmlPullParserException error) {
+            throw new IOException("Could not read the DOCX document content: " + error.getMessage(), error);
+        }
+        if (handler.blocks.isEmpty()) throw new IOException("No readable text was found in the DOCX.");
+        return handler.blocks;
     }
 
     private static String readEpub(byte[] bytes) throws IOException {
@@ -185,6 +242,62 @@ final class DocumentConverter {
         if (paragraph.length() > 0) {
             blocks.add(new Block(0, paragraph.toString()));
             paragraph.setLength(0);
+        }
+    }
+
+    private static final class DocxContentHandler {
+        final List<Block> blocks = new ArrayList<>();
+        private StringBuilder paragraph;
+        private boolean inText;
+        private int headingLevel;
+
+        void startElement(String name, String value) {
+            if (name.equals("p")) {
+                paragraph = new StringBuilder();
+                headingLevel = 0;
+            } else if (paragraph != null && name.equals("pStyle")) {
+                headingLevel = Math.max(headingLevel, headingLevel(value));
+            } else if (paragraph != null && name.equals("outlineLvl") && value != null) {
+                try {
+                    int outlineLevel = Integer.parseInt(value) + 1;
+                    if (outlineLevel >= 1 && outlineLevel <= 6) {
+                        headingLevel = Math.max(headingLevel, outlineLevel);
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            } else if (paragraph != null && name.equals("t")) {
+                inText = true;
+            } else if (paragraph != null && (name.equals("tab"))) {
+                paragraph.append('\t');
+            } else if (paragraph != null && (name.equals("br") || name.equals("cr"))) {
+                paragraph.append('\n');
+            }
+        }
+
+        void characters(String text) {
+            if (inText && paragraph != null) paragraph.append(text);
+        }
+
+        void endElement(String name) {
+            if (name.equals("t")) {
+                inText = false;
+            } else if (name.equals("p") && paragraph != null) {
+                String value = paragraph.toString().trim();
+                if (!value.isEmpty()) blocks.add(new Block(headingLevel, value));
+                paragraph = null;
+                inText = false;
+            }
+        }
+
+        private static int headingLevel(String style) {
+            if (style == null || !style.toLowerCase(Locale.ROOT).startsWith("heading")) return 0;
+            String suffix = style.substring("heading".length()).trim();
+            try {
+                int level = Integer.parseInt(suffix);
+                return level >= 1 && level <= 6 ? level : 0;
+            } catch (NumberFormatException ignored) {
+                return 0;
+            }
         }
     }
 

@@ -88,7 +88,7 @@ public final class MainActivity extends Activity {
         addSpaced(page, statusLabel, 8);
 
         TextView supported = new TextView(this);
-        supported.setText("Supported input: PDF, MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: EPUB, HTML, Markdown and TXT. Scanned PDFs require OCR and are not supported yet.");
+        supported.setText("Supported input: PDF, DOCX, MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: EPUB, HTML, Markdown and TXT. Scanned PDFs require OCR and are not supported yet.");
         supported.setTextSize(13);
         addSpaced(page, supported, 24);
 
