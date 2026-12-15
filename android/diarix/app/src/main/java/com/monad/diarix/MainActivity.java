@@ -8,6 +8,7 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.text.format.Formatter;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -101,7 +102,11 @@ public final class MainActivity extends Activity {
         modelSpinner = new Spinner(this);
         ArrayAdapter<String> modelAdapter = new ArrayAdapter<>(
                 this, android.R.layout.simple_spinner_item,
-                new String[]{ModelManager.Variant.TINY.label, ModelManager.Variant.BASE.label});
+                new String[]{
+                        ModelManager.Variant.TINY.label,
+                        ModelManager.Variant.BASE.label,
+                        ModelManager.Variant.LARGE_V3.label
+                });
         modelAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         modelSpinner.setAdapter(modelAdapter);
         page.addView(modelSpinner);
@@ -338,8 +343,7 @@ public final class MainActivity extends Activity {
     }
 
     private ModelManager.Variant selectedVariant() {
-        return modelSpinner.getSelectedItemPosition() == 1
-                ? ModelManager.Variant.BASE : ModelManager.Variant.TINY;
+        return ModelManager.Variant.values()[modelSpinner.getSelectedItemPosition()];
     }
 
     private void updateModelStatus() {
@@ -368,6 +372,53 @@ public final class MainActivity extends Activity {
                         status.setText("Model removed.");
                     })
                     .show();
+            return;
+        }
+
+        confirmModelDownload(variant);
+    }
+
+    private void confirmModelDownload(ModelManager.Variant variant) {
+        long requiredBytes = variant.pendingDownloadBytes(this);
+        long availableBytes = getFilesDir().getUsableSpace();
+        long minimumFreeBytes = requiredBytes + ModelManager.STORAGE_RESERVE_BYTES;
+        if (availableBytes < minimumFreeBytes) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Not enough storage")
+                    .setMessage("This download needs about "
+                            + Formatter.formatShortFileSize(this, minimumFreeBytes)
+                            + " free in app storage, including a 100 MB reserve. "
+                            + Formatter.formatShortFileSize(this, availableBytes)
+                            + " is currently available.")
+                    .setPositiveButton("OK", null)
+                    .show();
+            return;
+        }
+
+        String message = "Download about "
+                + Formatter.formatShortFileSize(this, requiredBytes)
+                + " to app storage? Available now: "
+                + Formatter.formatShortFileSize(this, availableBytes)
+                + ". This may use mobile data.";
+        if (variant == ModelManager.Variant.LARGE_V3) {
+            message += "\n\nLarge-v3 is resource-intensive. Transcription may be slow "
+                    + "or fail on devices with limited memory.";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Download " + variant.label + "?")
+                .setMessage(message)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Download", (dialog, which) -> startModelDownload(variant))
+                .show();
+    }
+
+    private void startModelDownload(ModelManager.Variant variant) {
+        long requiredBytes = variant.pendingDownloadBytes(this);
+        long minimumFreeBytes = requiredBytes + ModelManager.STORAGE_RESERVE_BYTES;
+        if (getFilesDir().getUsableSpace() < minimumFreeBytes) {
+            status.setText("Not enough free app storage. Need about "
+                    + Formatter.formatShortFileSize(this, minimumFreeBytes)
+                    + " including a 100 MB reserve.");
             return;
         }
 

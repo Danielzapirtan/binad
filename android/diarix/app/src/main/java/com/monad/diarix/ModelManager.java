@@ -36,6 +36,14 @@ final class ModelManager {
                         "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"),
                 new ModelFile("base-tokens.txt", 816_730L,
                         "a4edf0b719c10d28cd83f8c294449f99ff5d5dc0")
+        }),
+        LARGE_V3("large-v3", "Large-v3 int8 (about 1.78 GB)", new ModelFile[]{
+                new ModelFile("large-v3-encoder.int8.onnx", 766_671_985L,
+                        "d531cf17248acc43e8c09b472a0877055e770877857a5332fc1304b36534ec85"),
+                new ModelFile("large-v3-decoder.int8.onnx", 1_008_265_203L,
+                        "ebc6bfd88e162a46cb3edee8a7e727e1dcbc65cabecb19e2573695e4d495e1af"),
+                new ModelFile("large-v3-tokens.txt", 816_730L,
+                        "a4edf0b719c10d28cd83f8c294449f99ff5d5dc0")
         });
 
         final String id;
@@ -47,7 +55,21 @@ final class ModelManager {
             this.label = label;
             this.files = files;
         }
+
+        long pendingDownloadBytes(Context context) {
+            long bytes = 0;
+            File directory = modelDirectory(context, this);
+            for (ModelFile modelFile : files) {
+                File file = new File(directory, modelFile.name);
+                if (!file.isFile() || file.length() != modelFile.size) {
+                    bytes += modelFile.size;
+                }
+            }
+            return bytes;
+        }
     }
+
+    static final long STORAGE_RESERVE_BYTES = 100L * 1024 * 1024;
 
     interface ProgressListener {
         void onProgress(int percent, String message);

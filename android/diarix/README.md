@@ -19,9 +19,12 @@ reuse it from `app/build/`.
 
 The app's first use also requires downloading a multilingual int8 Whisper model
 from the sherpa-onnx Hugging Face model repository. Tiny is about 103 MB and
-Base is about 161 MB. Both model choices include Romanian support; choose
-automatic detection or Romanian, English, German, or French. Model files are
-stored in app-private storage and can be removed from the app.
+Base is about 161 MB. Large-v3 int8 is also available on demand and is about
+1.78 GB; the app checks available app storage and asks for confirmation before
+downloading. Large-v3 may be slow or fail on devices with limited memory.
+All model choices include Romanian support; choose automatic detection or
+Romanian, English, German, or French. Model files are stored in app-private
+storage and can be removed from the app.
 
 ## Current scope
 
