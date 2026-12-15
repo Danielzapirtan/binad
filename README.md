@@ -1,14 +1,15 @@
 # MONAD
 
-  MONAD is a small local launcher + collection of self-contained Flask apps for
-  media work, document conversion, and video processing. Each app lives under
-  `projects/` and runs independently with its own Python requirements.
+  MONAD is a small local launcher + collection of self-contained apps for media
+  work, document conversion, and video processing. The Flask apps live under
+  `projects/`; the native-like Diarix desktop app lives under `desktop/`.
 
   ## Included apps
 
   | App | Purpose | Local port |
   | --- | --- | ---: |
   | `diarix` | Media upload, trimming, transcription, and optional diarization | 5030 |
+  | `desktop/diarix` | Native-like Tauri transcription app for macOS and Linux | N/A |
   | `morphix` | Document conversion and split utilities with optional AI chapter/TOC generation | 5034 |
   | `pdfutils` | PDF utilities such as splitting and chapter detection | 5009 |
   | `vd` | Video download and local media processing | 5005 |
@@ -28,6 +29,9 @@
   Some apps also depend on large packages such as Whisper, `pyannote.audio`,
   PyMuPDF, EbookLib, or `yt-dlp`. These are installed from each app's
   `requirements.txt` when `test.sh` runs.
+
+  The desktop app has separate Node, Rust, FFmpeg, GTK/WebKit, and GPU backend
+  requirements; see [`desktop/diarix/README.md`](desktop/diarix/README.md).
 
   ## Quick start
 
@@ -59,6 +63,14 @@
   bash ./test.sh morphix
   bash ./test.sh vd
   bash ./test.sh pdfutils
+  ```
+
+  To run the Tauri desktop app:
+
+  ```bash
+  cd desktop/diarix
+  npm install
+  npm run tauri dev
   ```
 
   Open `index.html` in a browser, or visit these URLs once launched:
