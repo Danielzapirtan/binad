@@ -252,8 +252,13 @@ public final class MainActivity extends Activity {
                 .toLowerCase(java.util.Locale.ROOT);
         if (extension.equals("pdf")) {
             rangesHint.setText("Use 1-based PDF page numbers, such as 1-3,5. Parts keep their original pages.");
+        } else if (extension.equals("epub")) {
+            rangesHint.setText("Use 1-based chapter numbers in reading order, such as 1-3,5.");
+        } else if (extension.equals("docx") || extension.equals("txt") || extension.equals("md")
+                || extension.equals("markdown") || extension.equals("html") || extension.equals("htm")) {
+            rangesHint.setText("Use top-level heading numbers, such as 1-2,4.");
         } else {
-            rangesHint.setText("Use top-level heading numbers, such as 1-2,4. EPUB and MOBI splitting are not supported.");
+            rangesHint.setText("Splitting is available for PDF, EPUB, DOCX, TXT, Markdown and HTML.");
         }
     }
 

@@ -83,7 +83,7 @@ final class DocumentConverter {
         String extension = extension(inputName);
         return extension.equals("pdf") || extension.equals("docx") || extension.equals("txt")
                 || extension.equals("md") || extension.equals("markdown")
-                || extension.equals("html") || extension.equals("htm");
+                || extension.equals("html") || extension.equals("htm") || extension.equals("epub");
     }
 
     static String mimeType(String format) {
@@ -105,6 +105,8 @@ final class DocumentConverter {
 
         if (extension.equals("pdf")) {
             splitPdf(source, rangeSpec, stem, archive);
+        } else if (extension.equals("epub")) {
+            EpubSplitter.split(source, rangeSpec, stem, archive);
         } else if (extension.equals("docx") || extension.equals("txt") || extension.equals("md")
                 || extension.equals("markdown") || extension.equals("html") || extension.equals("htm")) {
             List<Block> blocks;
@@ -135,7 +137,7 @@ final class DocumentConverter {
                 archive.closeEntry();
             }
         } else {
-            throw new IOException("Splitting is supported for PDF, DOCX, TXT, Markdown and HTML files.");
+            throw new IOException("Splitting is supported for PDF, EPUB, DOCX, TXT, Markdown and HTML files.");
         }
 
         archive.finish();
@@ -188,7 +190,7 @@ final class DocumentConverter {
         }
     }
 
-    private static List<Range> parseRanges(String specification, int total) throws IOException {
+    static List<Range> parseRanges(String specification, int total) throws IOException {
         if (specification == null || specification.trim().isEmpty()) {
             throw new IOException("Enter ranges such as 1-3,5.");
         }
@@ -229,7 +231,7 @@ final class DocumentConverter {
         return sections;
     }
 
-    private static String partName(String stem, int number, String extension) {
+    static String partName(String stem, int number, String extension) {
         return stem + "-part-" + String.format(Locale.ROOT, "%02d", number) + "." + extension;
     }
 
@@ -401,7 +403,7 @@ final class DocumentConverter {
         }
     }
 
-    private static final class Range {
+    static final class Range {
         final int first;
         final int last;
 
