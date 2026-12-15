@@ -19,7 +19,22 @@ import java.util.Locale;
 final class ModelManager {
     private static final String HUGGING_FACE =
             "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-";
+    private static final String DIARIZATION_SEGMENTATION_URL =
+            "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/";
+    private static final String DIARIZATION_EMBEDDING_URL =
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+                    + "speaker-recongition-models/";
     private static final int HTTP_RANGE_NOT_SATISFIABLE = 416;
+    private static final ModelFile[] DIARIZATION_FILES = {
+            new ModelFile("pyannote-segmentation-3-0.onnx", "model.onnx", 5_992_913L,
+                    "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+                    DIARIZATION_SEGMENTATION_URL),
+            new ModelFile("3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+                    "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+                    39_593_762L,
+                    "f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498",
+                    DIARIZATION_EMBEDDING_URL)
+    };
 
     enum Variant {
         TINY("tiny", "Tiny (about 103 MB)", new ModelFile[]{
@@ -36,6 +51,14 @@ final class ModelManager {
                 new ModelFile("base-decoder.int8.onnx", 130_672_026L,
                         "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d"),
                 new ModelFile("base-tokens.txt", 816_730L,
+                        "a4edf0b719c10d28cd83f8c294449f99ff5d5dc0")
+        }),
+        MEDIUM("medium", "Medium int8 (about 946 MB)", new ModelFile[]{
+                new ModelFile("medium-encoder.int8.onnx", 374_196_283L,
+                        "1c54582b4d829de0089f6cb63bbbdb3bf7555398bacaf855fbecf1a84dfd193e"),
+                new ModelFile("medium-decoder.int8.onnx", 571_059_257L,
+                        "595d00a338a365a7bfa0ca7f296cabc639583bef770ab6130df90f49a6412747"),
+                new ModelFile("medium-tokens.txt", 816_730L,
                         "a4edf0b719c10d28cd83f8c294449f99ff5d5dc0")
         }),
         LARGE_V3("large-v3", "Large-v3 int8 (about 1.78 GB)", new ModelFile[]{
@@ -133,13 +156,29 @@ final class ModelManager {
 
     private static final class ModelFile {
         final String name;
+        final String remoteName;
         final long size;
         final String digest;
+        final String urlPrefix;
 
         ModelFile(String name, long size, String digest) {
+            this(name, name, size, digest, null);
+        }
+
+        ModelFile(String name, String remoteName, long size, String digest) {
+            this(name, remoteName, size, digest, null);
+        }
+
+        ModelFile(String name, long size, String digest, String urlPrefix) {
+            this(name, name, size, digest, urlPrefix);
+        }
+
+        ModelFile(String name, String remoteName, long size, String digest, String urlPrefix) {
             this.name = name;
+            this.remoteName = remoteName;
             this.size = size;
             this.digest = digest;
+            this.urlPrefix = urlPrefix;
         }
 
         boolean usesGitSha1() {
@@ -154,9 +193,20 @@ final class ModelManager {
         return new File(new File(context.getFilesDir(), "models"), variant.id);
     }
 
+    static File diarizationModelDirectory(Context context) {
+        return new File(new File(context.getFilesDir(), "models"), "diarization");
+    }
+
     static boolean isInstalled(Context context, Variant variant) {
-        File directory = modelDirectory(context, variant);
-        for (ModelFile modelFile : variant.files) {
+        return areInstalled(modelDirectory(context, variant), variant.files);
+    }
+
+    static boolean areDiarizationModelsInstalled(Context context) {
+        return areInstalled(diarizationModelDirectory(context), DIARIZATION_FILES);
+    }
+
+    private static boolean areInstalled(File directory, ModelFile[] files) {
+        for (ModelFile modelFile : files) {
             File file = new File(directory, modelFile.name);
             if (!file.isFile() || file.length() != modelFile.size) {
                 return false;
@@ -170,18 +220,70 @@ final class ModelManager {
             Variant variant,
             ProgressListener listener,
             DownloadControl control) throws IOException {
-        File directory = modelDirectory(context, variant);
+        downloadFiles(context, modelDirectory(context, variant), variant.files,
+                HUGGING_FACE + variant.id + "/resolve/main/", listener, control);
+    }
+
+    static long pendingDiarizationDownloadBytes(Context context) {
+        return pendingDownloadBytes(diarizationModelDirectory(context), DIARIZATION_FILES);
+    }
+
+    static boolean hasPartialDiarizationDownload(Context context) {
+        return hasPartialDownload(diarizationModelDirectory(context), DIARIZATION_FILES);
+    }
+
+    static void downloadDiarizationModels(
+            Context context, ProgressListener listener, DownloadControl control) throws IOException {
+        File directory = diarizationModelDirectory(context);
+        if (!directory.isDirectory() && !directory.mkdirs()) {
+            throw new IOException("Could not create speaker model directory.");
+        }
+        downloadFiles(context, directory, DIARIZATION_FILES, "", listener, control);
+    }
+
+    private static long pendingDownloadBytes(File directory, ModelFile[] files) {
+        long bytes = 0;
+        for (ModelFile modelFile : files) {
+            File file = new File(directory, modelFile.name);
+            if (file.isFile() && file.length() == modelFile.size) {
+                continue;
+            }
+            File partial = new File(directory, modelFile.name + ".part");
+            long partialBytes = partial.isFile() ? partial.length() : 0;
+            bytes += partialBytes < modelFile.size
+                    ? modelFile.size - partialBytes : modelFile.size;
+        }
+        return bytes;
+    }
+
+    private static boolean hasPartialDownload(File directory, ModelFile[] files) {
+        for (ModelFile modelFile : files) {
+            File partial = new File(directory, modelFile.name + ".part");
+            if (partial.isFile() && partial.length() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void downloadFiles(
+            Context context,
+            File directory,
+            ModelFile[] files,
+            String urlPrefix,
+            ProgressListener listener,
+            DownloadControl control) throws IOException {
         if (!directory.isDirectory() && !directory.mkdirs()) {
             throw new IOException("Could not create model directory.");
         }
 
         long totalBytes = 0;
-        for (ModelFile modelFile : variant.files) {
+        for (ModelFile modelFile : files) {
             totalBytes += modelFile.size;
         }
         long completedBytes = 0;
 
-        for (ModelFile modelFile : variant.files) {
+        for (ModelFile modelFile : files) {
             control.checkCancelled();
             File destination = new File(directory, modelFile.name);
             if (destination.isFile() && destination.length() == modelFile.size
@@ -204,7 +306,8 @@ final class ModelManager {
                 deleteTemporary(temporary);
             }
 
-            downloadFile(variant, modelFile, temporary, completedBytes, totalBytes,
+            downloadFile(modelFile.urlPrefix == null ? urlPrefix : modelFile.urlPrefix,
+                    modelFile, temporary, completedBytes, totalBytes,
                     listener, control);
             control.checkCancelled();
             if (temporary.length() != modelFile.size
@@ -222,7 +325,7 @@ final class ModelManager {
     }
 
     private static void downloadFile(
-            Variant variant,
+            String urlPrefix,
             ModelFile modelFile,
             File temporary,
             long completedBytes,
@@ -239,8 +342,7 @@ final class ModelManager {
 
             HttpURLConnection connection = null;
             try {
-                URL url = new URL(HUGGING_FACE + variant.id + "/resolve/main/"
-                        + modelFile.name + "?download=true");
+                URL url = new URL(urlPrefix + modelFile.remoteName + "?download=true");
                 connection = (HttpURLConnection) url.openConnection();
                 connection.setConnectTimeout(20_000);
                 connection.setReadTimeout(60_000);

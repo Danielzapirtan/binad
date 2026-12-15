@@ -20,14 +20,22 @@ NDK 27.2.12479018 and CMake 3.22.1.
 
 The app's first use also requires downloading a multilingual int8 Whisper model
 from the sherpa-onnx Hugging Face model repository. Tiny is about 103 MB and
-Base is about 161 MB. Large-v3 int8 is also available on demand and is about
-1.78 GB; the app checks available app storage and asks for confirmation before
-downloading. Large-v3 may be slow or fail on devices with limited memory.
+Base is about 161 MB, Medium int8 is about 946 MB, and Large-v3 int8 is about
+1.78 GB. The app checks available app storage and asks for confirmation before
+downloading Medium or Large-v3; both may be slow or fail on devices with
+limited memory.
 All model choices include Romanian support; choose automatic detection or
 Romanian, English, German, or French. Model files are stored in app-private
 storage and can be removed from the app. Downloads can be canceled and resumed
 by choosing Download again; completed files are checksum-verified and partial
 files are retained for resuming after an interruption.
+
+Speaker labeling is optional and requires downloading about 46 MB of sherpa-onnx
+Pyannote segmentation and 3D-Speaker embedding models. When enabled, speaker
+turns are detected locally and each Whisper section is labeled with the speaker
+whose turn overlaps it most. Diarization processes a media file in one pass;
+very long recordings may exceed device memory and will be rejected with a
+message to shorten the audio or disable labeling.
 
 ## Current scope
 
@@ -38,11 +46,12 @@ files are retained for resuming after an interruption.
   as a UTF-8 `.txt` file.
 - Select transcript sections and export their audio as mono 16 kHz PCM WAV files
   in a ZIP archive.
+- Optionally diarize speakers and label transcript sections; speaker names are
+  not editable yet.
 
 Whisper segment timestamps are rebased across the app's 30-second decode
-windows; they are segment-level rather than word-level alignment. Transcript
-editing and selected audio-clip export are supported. Video preview, YouTube
-downloads, and speaker diarization/renaming are not included yet. The app
+windows; they are segment-level rather than word-level alignment. Video
+preview, YouTube downloads, and speaker renaming are not included yet. The app
 currently uses sherpa-onnx's multilingual Whisper model because it has broad
 language coverage for Romanian; sherpa-onnx is the inference runtime, rather
 than a new acoustic model family.

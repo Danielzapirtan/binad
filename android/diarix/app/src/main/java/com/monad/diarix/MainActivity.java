@@ -47,6 +47,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_SAVE_CLIPS = 3;
     private static final String PREFERENCES = "diarix";
     private static final String MEDIA_URIS = "media_uris";
+    private static final String DIARIZATION_ENABLED = "diarization_enabled";
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final List<MediaItem> mediaItems = new ArrayList<>();
@@ -57,16 +58,20 @@ public final class MainActivity extends Activity {
     private Spinner languageSpinner;
     private Button selectButton;
     private Button modelButton;
+    private Button speakerModelButton;
     private Button cancelDownloadButton;
     private Button transcribeButton;
     private Button saveButton;
     private Button exportClipsButton;
     private ProgressBar progressBar;
     private TextView modelStatus;
+    private TextView speakerModelStatus;
     private TextView status;
+    private CheckBox speakerDiarizationCheckBox;
     private LinearLayout transcriptList;
     private List<ClipRequest> pendingClipExport = new ArrayList<>();
     private ModelManager.DownloadControl activeDownload;
+    private boolean busy;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -119,6 +124,7 @@ public final class MainActivity extends Activity {
                 new String[]{
                         ModelManager.Variant.TINY.label,
                         ModelManager.Variant.BASE.label,
+                        ModelManager.Variant.MEDIUM.label,
                         ModelManager.Variant.LARGE_V3.label
                 });
         modelAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
@@ -148,6 +154,23 @@ public final class MainActivity extends Activity {
         languageSpinner.setAdapter(languageAdapter);
         languageSpinner.setSelection(1);
         page.addView(languageSpinner);
+
+        addSpaced(page, heading("Speaker diarization"), 18);
+        speakerModelStatus = new TextView(this);
+        speakerModelStatus.setTextSize(13);
+        addSpaced(page, speakerModelStatus, 4);
+
+        speakerModelButton = new Button(this);
+        speakerModelButton.setOnClickListener(view -> downloadOrRemoveSpeakerModels());
+        addSpaced(page, speakerModelButton, 8);
+
+        speakerDiarizationCheckBox = new CheckBox(this);
+        speakerDiarizationCheckBox.setText("Label transcript sections by speaker");
+        speakerDiarizationCheckBox.setChecked(
+                preferences().getBoolean(DIARIZATION_ENABLED, false));
+        speakerDiarizationCheckBox.setOnCheckedChangeListener((button, checked) ->
+                preferences().edit().putBoolean(DIARIZATION_ENABLED, checked).apply());
+        page.addView(speakerDiarizationCheckBox);
 
         transcribeButton = new Button(this);
         transcribeButton.setText("Transcribe selected files");
@@ -181,9 +204,9 @@ public final class MainActivity extends Activity {
         addSpaced(page, exportClipsButton, 8);
 
         TextView note = new TextView(this);
-        note.setText("Model files are downloaded from the sherpa-onnx Whisper model repository "
-                + "and stored in app-private storage. Whisper segment timestamps are "
-                + "segment-level, not word-level alignment.");
+        note.setText("Whisper segment timestamps are segment-level, not word-level alignment. "
+                + "Speaker labels choose the diarized speaker with the greatest time overlap "
+                + "for each transcript section.");
         note.setTextSize(12);
         addSpaced(page, note, 18);
 
@@ -384,7 +407,20 @@ public final class MainActivity extends Activity {
             modelStatus.setText("Not installed. Internet is required for the initial model download.");
         }
         modelButton.setText(installed ? "Remove model to free storage" : "Download model");
-        transcribeButton.setEnabled(installed && !mediaItems.isEmpty());
+        modelButton.setEnabled(!busy);
+        boolean speakerModelsInstalled = ModelManager.areDiarizationModelsInstalled(this);
+        if (speakerModelsInstalled) {
+            speakerModelStatus.setText("Speaker models installed on this device.");
+        } else if (ModelManager.hasPartialDiarizationDownload(this)) {
+            speakerModelStatus.setText("Partial speaker-model download saved. Download again to resume.");
+        } else {
+            speakerModelStatus.setText("Optional on-device speaker models: about 46 MB.");
+        }
+        speakerModelButton.setText(speakerModelsInstalled
+                ? "Remove speaker models" : "Download speaker models");
+        speakerModelButton.setEnabled(!busy);
+        speakerDiarizationCheckBox.setEnabled(speakerModelsInstalled && !busy);
+        transcribeButton.setEnabled(installed && !mediaItems.isEmpty() && !busy);
     }
 
     private void downloadOrRemoveModel() {
@@ -432,6 +468,8 @@ public final class MainActivity extends Activity {
         if (variant == ModelManager.Variant.LARGE_V3) {
             message += "\n\nLarge-v3 is resource-intensive. Transcription may be slow "
                     + "or fail on devices with limited memory.";
+        } else if (variant == ModelManager.Variant.MEDIUM) {
+            message += "\n\nMedium may be slow or fail on devices with limited memory.";
         }
         new AlertDialog.Builder(this)
                 .setTitle("Download " + variant.label + "?")
@@ -487,6 +525,95 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void downloadOrRemoveSpeakerModels() {
+        if (ModelManager.areDiarizationModelsInstalled(this)) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Remove speaker models?")
+                    .setMessage("This frees storage. You can download them again later.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Remove", (dialog, which) -> {
+                        deleteDirectoryContents(ModelManager.diarizationModelDirectory(this));
+                        speakerDiarizationCheckBox.setChecked(false);
+                        updateModelStatus();
+                        status.setText("Speaker models removed.");
+                    })
+                    .show();
+            return;
+        }
+
+        long requiredBytes = ModelManager.pendingDiarizationDownloadBytes(this);
+        long availableBytes = getFilesDir().getUsableSpace();
+        long minimumFreeBytes = requiredBytes + ModelManager.STORAGE_RESERVE_BYTES;
+        if (availableBytes < minimumFreeBytes) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Not enough storage")
+                    .setMessage("The speaker models need about "
+                            + Formatter.formatShortFileSize(this, minimumFreeBytes)
+                            + " free in app storage, including a 100 MB reserve. "
+                            + Formatter.formatShortFileSize(this, availableBytes)
+                            + " is currently available.")
+                    .setPositiveButton("OK", null)
+                    .show();
+            return;
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("Download speaker models?")
+                .setMessage("Download about "
+                        + Formatter.formatShortFileSize(this, requiredBytes)
+                        + " for local speaker labeling? Available now: "
+                        + Formatter.formatShortFileSize(this, availableBytes)
+                        + ". This may use mobile data.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Download", (dialog, which) -> startSpeakerModelDownload())
+                .show();
+    }
+
+    private void startSpeakerModelDownload() {
+        long requiredBytes = ModelManager.pendingDiarizationDownloadBytes(this);
+        long minimumFreeBytes = requiredBytes + ModelManager.STORAGE_RESERVE_BYTES;
+        if (getFilesDir().getUsableSpace() < minimumFreeBytes) {
+            status.setText("Not enough free app storage for the speaker models.");
+            return;
+        }
+
+        ModelManager.DownloadControl downloadControl = new ModelManager.DownloadControl();
+        activeDownload = downloadControl;
+        setBusy(true);
+        cancelDownloadButton.setEnabled(true);
+        cancelDownloadButton.setVisibility(View.VISIBLE);
+        progressBar.setVisibility(View.VISIBLE);
+        progressBar.setProgress(0);
+        status.setText("Downloading speaker models...");
+        executor.execute(() -> {
+            try {
+                ModelManager.downloadDiarizationModels(this,
+                        (percent, message) -> runOnUiThread(() -> {
+                            if (!downloadControl.isCancelled()) {
+                                progressBar.setProgress(percent);
+                                status.setText(message + " (" + percent + "%)");
+                            }
+                        }), downloadControl);
+                runOnUiThread(() -> {
+                    speakerDiarizationCheckBox.setChecked(true);
+                    status.setText("Speaker models downloaded and verified.");
+                    finishWork();
+                });
+            } catch (ModelManager.DownloadCancelledException error) {
+                runOnUiThread(() -> {
+                    status.setText("Speaker-model download canceled. Partial data was kept; "
+                            + "download again to resume.");
+                    finishWork();
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    status.setText("Speaker-model download failed: " + error.getMessage());
+                    finishWork();
+                });
+            }
+        });
+    }
+
     private void cancelModelDownload() {
         if (activeDownload != null) {
             cancelDownloadButton.setEnabled(false);
@@ -503,6 +630,11 @@ public final class MainActivity extends Activity {
         ModelManager.Variant variant = selectedVariant();
         if (!ModelManager.isInstalled(this, variant)) {
             status.setText("Download the selected model first.");
+            return;
+        }
+        boolean labelSpeakers = speakerDiarizationCheckBox.isChecked();
+        if (labelSpeakers && !ModelManager.areDiarizationModelsInstalled(this)) {
+            status.setText("Download the speaker models before enabling speaker labels.");
             return;
         }
         List<MediaItem> sources = new ArrayList<>(mediaItems);
@@ -540,9 +672,26 @@ public final class MainActivity extends Activity {
                                             + percent / sources.size();
                                     progressBar.setProgress(overall);
                                 }));
+                        List<SherpaDiarizer.SpeakerTurn> speakerTurns = new ArrayList<>();
+                        if (labelSpeakers) {
+                            runOnUiThread(() -> status.setText(
+                                    "Diarizing speakers: " + item.name));
+                            speakerTurns = SherpaDiarizer.diarize(
+                                    pcmFile,
+                                    ModelManager.diarizationModelDirectory(this),
+                                    percent -> runOnUiThread(() -> {
+                                        status.setText("Diarizing speakers: " + item.name);
+                                        int overall = (sourceIndex * 100) / sources.size()
+                                                + 50 / sources.size()
+                                                + percent / (2 * sources.size());
+                                        progressBar.setProgress(overall);
+                                    }));
+                        }
                         for (SherpaTranscriber.Segment segment : segments) {
                             completedSections.add(new TranscriptSection(
-                                    item, segment.startMillis, segment.endMillis, segment.text));
+                                    item, segment.startMillis, segment.endMillis, segment.text,
+                                    labelSpeakers ? SherpaDiarizer.speakerFor(
+                                            segment.startMillis, segment.endMillis, speakerTurns) : -1));
                         }
                     } finally {
                         if (pcmFile.exists() && !pcmFile.delete()) {
@@ -621,7 +770,9 @@ public final class MainActivity extends Activity {
             row.setBackgroundColor(0xfff1f1f1);
 
             section.selected = new CheckBox(this);
-            section.selected.setText(section.source.name + "  ["
+            String speaker = section.speakerId < 0
+                    ? "" : speakerLabel(section.speakerId) + "  ";
+            section.selected.setText(section.source.name + "  " + speaker + "["
                     + formatTime(section.startMillis) + " - "
                     + formatTime(section.endMillis) + "]");
             section.selected.setChecked(true);
@@ -664,12 +815,17 @@ public final class MainActivity extends Activity {
             text.append('[')
                     .append(formatTime(section.startMillis))
                     .append(" - ")
-                    .append(formatTime(section.endMillis))
-                    .append("] ")
-                    .append(section.editor.getText().toString().trim())
-                    .append('\n');
+                    .append(formatTime(section.endMillis)).append("] ");
+            if (section.speakerId >= 0) {
+                text.append(speakerLabel(section.speakerId)).append(": ");
+            }
+            text.append(section.editor.getText().toString().trim()).append('\n');
         }
         return text.toString().trim();
+    }
+
+    private String speakerLabel(int speakerId) {
+        return "Speaker " + (speakerId + 1);
     }
 
     private void exportSelectedClips() {
@@ -830,10 +986,14 @@ public final class MainActivity extends Activity {
     }
 
     private void setBusy(boolean busy) {
+        this.busy = busy;
         selectButton.setEnabled(!busy);
         modelButton.setEnabled(!busy);
+        speakerModelButton.setEnabled(!busy);
         modelSpinner.setEnabled(!busy);
         languageSpinner.setEnabled(!busy);
+        speakerDiarizationCheckBox.setEnabled(
+                !busy && ModelManager.areDiarizationModelsInstalled(this));
         transcribeButton.setEnabled(!busy);
         saveButton.setEnabled(!busy && !transcriptSections.isEmpty());
         exportClipsButton.setEnabled(!busy && !transcriptSections.isEmpty());
@@ -908,14 +1068,17 @@ public final class MainActivity extends Activity {
         final long startMillis;
         final long endMillis;
         final String text;
+        final int speakerId;
         CheckBox selected;
         EditText editor;
 
-        TranscriptSection(MediaItem source, long startMillis, long endMillis, String text) {
+        TranscriptSection(
+                MediaItem source, long startMillis, long endMillis, String text, int speakerId) {
             this.source = source;
             this.startMillis = startMillis;
             this.endMillis = endMillis;
             this.text = text;
+            this.speakerId = speakerId;
         }
     }
 
