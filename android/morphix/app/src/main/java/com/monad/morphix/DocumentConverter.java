@@ -7,6 +7,7 @@ import com.tom_roush.pdfbox.text.PDFTextStripper;
 import android.util.Xml;
 
 import java.io.ByteArrayOutputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -78,14 +79,158 @@ final class DocumentConverter {
         return baseName(source) + "." + target;
     }
 
+    static boolean supportsSplitting(String inputName) {
+        String extension = extension(inputName);
+        return extension.equals("pdf") || extension.equals("docx") || extension.equals("txt")
+                || extension.equals("md") || extension.equals("markdown")
+                || extension.equals("html") || extension.equals("htm");
+    }
+
     static String mimeType(String format) {
         switch (format) {
             case "epub": return "application/epub+zip";
             case "html": return "text/html";
             case "md": return "text/markdown";
             case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            case "zip": return "application/zip";
             default: return "text/plain";
         }
+    }
+
+    static void split(InputStream input, String inputName, String rangeSpec, OutputStream output) throws IOException {
+        String extension = extension(inputName);
+        byte[] source = readLimited(input, MAX_INPUT_BYTES);
+        ZipOutputStream archive = new ZipOutputStream(output, StandardCharsets.UTF_8);
+        String stem = baseName(inputName);
+
+        if (extension.equals("pdf")) {
+            splitPdf(source, rangeSpec, stem, archive);
+        } else if (extension.equals("docx") || extension.equals("txt") || extension.equals("md")
+                || extension.equals("markdown") || extension.equals("html") || extension.equals("htm")) {
+            List<Block> blocks;
+            if (extension.equals("docx")) {
+                blocks = readDocx(source);
+            } else {
+                String text = extension.equals("html") || extension.equals("htm")
+                        ? htmlToText(new String(source, StandardCharsets.UTF_8))
+                        : new String(source, StandardCharsets.UTF_8);
+                blocks = parseBlocks(text);
+            }
+            List<List<Block>> sections = groupBlocks(blocks);
+            if (sections.size() < 2) {
+                throw new IOException("At least two top-level headings are needed to split this document.");
+            }
+            List<Range> ranges = parseRanges(rangeSpec, sections.size());
+            String outputExtension = extension.equals("htm") ? "html"
+                    : extension.equals("markdown") ? "md" : extension;
+            for (int i = 0; i < ranges.size(); i++) {
+                Range range = ranges.get(i);
+                List<Block> part = new ArrayList<>();
+                for (int section = range.first; section <= range.last; section++) {
+                    part.addAll(sections.get(section));
+                }
+                String filename = partName(stem, i + 1, outputExtension);
+                archive.putNextEntry(new ZipEntry(filename));
+                writeDocumentPart(part, outputExtension, stem, archive);
+                archive.closeEntry();
+            }
+        } else {
+            throw new IOException("Splitting is supported for PDF, DOCX, TXT, Markdown and HTML files.");
+        }
+
+        archive.finish();
+        archive.flush();
+    }
+
+    private static void splitPdf(byte[] bytes, String rangeSpec, String stem, ZipOutputStream archive)
+            throws IOException {
+        try (PDDocument source = PDDocument.load(new java.io.ByteArrayInputStream(bytes))) {
+            List<Range> ranges = parseRanges(rangeSpec, source.getNumberOfPages());
+            for (int i = 0; i < ranges.size(); i++) {
+                Range range = ranges.get(i);
+                archive.putNextEntry(new ZipEntry(partName(stem, i + 1, "pdf")));
+                try (PDDocument part = new PDDocument()) {
+                    for (int page = range.first; page <= range.last; page++) {
+                        part.importPage(source.getPage(page));
+                    }
+                    part.save(new FilterOutputStream(archive) {
+                        @Override
+                        public void close() throws IOException {
+                            flush();
+                        }
+                    });
+                }
+                archive.closeEntry();
+            }
+        } catch (InvalidPasswordException error) {
+            throw new IOException("Password-protected PDFs cannot be split.", error);
+        }
+    }
+
+    private static void writeDocumentPart(List<Block> blocks, String extension, String title, OutputStream output)
+            throws IOException {
+        switch (extension) {
+            case "docx":
+                ByteArrayOutputStream docx = new ByteArrayOutputStream();
+                writeDocx(blocks, docx);
+                docx.writeTo(output);
+                break;
+            case "html":
+                output.write(renderHtml(blocks, title).getBytes(StandardCharsets.UTF_8));
+                break;
+            case "md":
+            case "markdown":
+                output.write(renderMarkdown(blocks).getBytes(StandardCharsets.UTF_8));
+                break;
+            default:
+                output.write(renderText(blocks).getBytes(StandardCharsets.UTF_8));
+                break;
+        }
+    }
+
+    private static List<Range> parseRanges(String specification, int total) throws IOException {
+        if (specification == null || specification.trim().isEmpty()) {
+            throw new IOException("Enter ranges such as 1-3,5.");
+        }
+        List<Range> ranges = new ArrayList<>();
+        for (String tokenValue : specification.split(",")) {
+            String token = tokenValue.trim();
+            String[] bounds = token.split("-", -1);
+            if (bounds.length > 2 || bounds[0].trim().isEmpty()
+                    || (bounds.length == 2 && bounds[1].trim().isEmpty())) {
+                throw new IOException("Invalid range '" + token + "'. Use ranges such as 1-3,5.");
+            }
+            try {
+                int first = Integer.parseInt(bounds[0].trim());
+                int last = bounds.length == 1 ? first : Integer.parseInt(bounds[1].trim());
+                if (first < 1 || last < first || last > total) {
+                    throw new IOException("Range '" + token + "' is outside the document (1-" + total + ").");
+                }
+                ranges.add(new Range(first - 1, last - 1));
+            } catch (NumberFormatException error) {
+                throw new IOException("Invalid range '" + token + "'. Use ranges such as 1-3,5.", error);
+            }
+        }
+        if (ranges.isEmpty()) throw new IOException("Enter at least one range.");
+        return ranges;
+    }
+
+    private static List<List<Block>> groupBlocks(List<Block> blocks) {
+        List<List<Block>> sections = new ArrayList<>();
+        List<Block> current = new ArrayList<>();
+        for (Block block : blocks) {
+            if (block.level == 1 && !current.isEmpty()) {
+                sections.add(current);
+                current = new ArrayList<>();
+            }
+            current.add(block);
+        }
+        if (!current.isEmpty()) sections.add(current);
+        return sections;
+    }
+
+    private static String partName(String stem, int number, String extension) {
+        return stem + "-part-" + String.format(Locale.ROOT, "%02d", number) + "." + extension;
     }
 
     private static String extension(String name) {
@@ -199,7 +344,14 @@ final class DocumentConverter {
     }
 
     static String htmlToText(String html) {
-        String withBreaks = html.replaceAll("(?is)<(br|/p|/div|/h[1-6]|/li|/tr|/section|/article)\\b[^>]*>", "\n");
+        String withHeadings = html;
+        for (int level = 1; level <= 6; level++) {
+            String hashes = new String(new char[level]).replace("\0", "#");
+            withHeadings = withHeadings.replaceAll(
+                    "(?is)<h" + level + "\\b[^>]*>(.*?)</h" + level + "\\s*>",
+                    "\n" + hashes + " $1\n");
+        }
+        String withBreaks = withHeadings.replaceAll("(?is)<(br|/p|/div|/h[1-6]|/li|/tr|/section|/article)\\b[^>]*>", "\n");
         withBreaks = withBreaks.replaceAll("(?is)<(p|div|h[1-6]|li|tr|section|article)\\b[^>]*>", "\n");
         String plain = withBreaks.replaceAll("(?is)<script\\b[^>]*>.*?</script>", "")
                 .replaceAll("(?is)<style\\b[^>]*>.*?</style>", "")
@@ -246,6 +398,16 @@ final class DocumentConverter {
         if (paragraph.length() > 0) {
             blocks.add(new Block(0, paragraph.toString()));
             paragraph.setLength(0);
+        }
+    }
+
+    private static final class Range {
+        final int first;
+        final int last;
+
+        Range(int first, int last) {
+            this.first = first;
+            this.last = last;
         }
     }
 

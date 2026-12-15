@@ -14,12 +14,17 @@ the user; it does not upload documents or require storage permissions.
   Scanned/image-only PDFs and password-protected PDFs are not supported.
 - DOCX paragraphs and heading styles can be converted to any supported output.
 - DOCX export creates a text-only document with paragraph and heading styles.
+- Split PDF files using 1-based page ranges, or split DOCX, TXT, Markdown and
+  HTML at top-level headings. Selected parts are saved together in one ZIP.
+  EPUB and MOBI/PRC splitting are not supported.
 
 This first native version focuses on local conversion. DOCX conversion keeps
 paragraph text and heading levels; images, tables, and detailed formatting are
-not preserved. The Flask app's document splitting and AI-assisted operations
-are not included. Other conversions preserve text and basic Markdown headings;
-images, layout, formatting, and EPUB resources are not preserved.
+not preserved. Splitting heading-based documents re-renders the text and
+headings, so images and other formatting are not preserved. The Flask app's
+AI-assisted operations are not included. Other conversions preserve text and
+basic Markdown headings; images, layout, formatting, and EPUB resources are
+not preserved.
 
 ## Build
 
