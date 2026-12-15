@@ -1,5 +1,9 @@
 package com.monad.morphix;
 
+import com.tom_roush.pdfbox.pdmodel.PDDocument;
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException;
+import com.tom_roush.pdfbox.text.PDFTextStripper;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -30,6 +34,8 @@ final class DocumentConverter {
             if (!book.title.isEmpty()) title = book.title;
         } else if (extension.equals("epub")) {
             text = readEpub(source);
+        } else if (extension.equals("pdf")) {
+            text = readPdf(source);
         } else if (extension.equals("txt") || extension.equals("md") || extension.equals("markdown")) {
             text = new String(source, StandardCharsets.UTF_8);
         } else if (extension.equals("html") || extension.equals("htm")) {
@@ -92,6 +98,21 @@ final class DocumentConverter {
             output.write(buffer, 0, count);
         }
         return output.toByteArray();
+    }
+
+    private static String readPdf(byte[] bytes) throws IOException {
+        try (PDDocument document = PDDocument.load(new java.io.ByteArrayInputStream(bytes))) {
+            PDFTextStripper stripper = new PDFTextStripper();
+            stripper.setSortByPosition(true);
+            stripper.setPageEnd("\n\n");
+            String text = stripper.getText(document).trim();
+            if (text.isEmpty()) {
+                throw new IOException("No extractable text found. Scanned/image-only PDFs require OCR, which is not supported yet.");
+            }
+            return text;
+        } catch (InvalidPasswordException error) {
+            throw new IOException("Password-protected PDFs cannot be converted.", error);
+        }
     }
 
     private static String readEpub(byte[] bytes) throws IOException {

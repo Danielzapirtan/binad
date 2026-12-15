@@ -6,13 +6,15 @@ the user; it does not upload documents or require storage permissions.
 
 ## Supported conversion
 
-- Input: DRM-free MOBI/PRC, EPUB, TXT, Markdown, HTML
+- Input: PDF, DRM-free MOBI/PRC, EPUB, TXT, Markdown, HTML
 - Output: EPUB, HTML, Markdown, TXT
 - MOBI/PRC text is decoded from PalmDOC compression and packaged as an EPUB.
   Encrypted/DRM-protected books are rejected.
+- PDF files with extractable text can be converted to any supported output.
+  Scanned/image-only PDFs and password-protected PDFs are not supported.
 
-This first native version focuses on local conversion. The Flask app's PDF and
-DOCX handling, document splitting, and AI-assisted operations are not included.
+This first native version focuses on local conversion. The Flask app's DOCX
+handling, document splitting, and AI-assisted operations are not included.
 Conversion preserves text and basic Markdown headings; images, layout,
 formatting, and EPUB resources are not preserved.
 

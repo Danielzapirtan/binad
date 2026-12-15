@@ -15,6 +15,8 @@ import android.widget.LinearLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
 
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader;
+
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.concurrent.ExecutorService;
@@ -34,6 +36,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        PDFBoxResourceLoader.init(getApplicationContext());
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -85,7 +88,7 @@ public final class MainActivity extends Activity {
         addSpaced(page, statusLabel, 8);
 
         TextView supported = new TextView(this);
-        supported.setText("Supported input: MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: EPUB, HTML, Markdown and TXT.");
+        supported.setText("Supported input: PDF, MOBI/PRC, EPUB, TXT, Markdown and HTML. Output: EPUB, HTML, Markdown and TXT. Scanned PDFs require OCR and are not supported yet.");
         supported.setTextSize(13);
         addSpaced(page, supported, 24);
 
