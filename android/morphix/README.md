@@ -13,22 +13,26 @@ the user; it does not upload documents or require storage permissions.
 - PDF files can be converted using selectable text; pages without extractable
   text are OCR'd on-device with the bundled Latin text-recognition model.
   Password-protected PDFs are not supported.
-- DOCX paragraphs and heading styles can be converted to any supported output.
-- DOCX export creates a text-only document with paragraph and heading styles.
-- PDF export creates a text-only document with wrapped paragraphs and headings;
-  original images, layout, and formatting are not preserved.
+- DOCX paragraphs, heading styles, and simple tables are converted. Embedded
+  body images are included in DOCX, EPUB, HTML, and PDF output; Markdown uses
+  data URIs and plain text uses an alt-text label.
+- DOCX export preserves paragraphs, heading styles, simple tables, and embedded
+  images.
+- PDF export includes wrapped text, headings, simple tables, and embedded
+  raster images; original page layout and detailed formatting are not preserved.
 - Split PDF files using 1-based page ranges, EPUBs using chapter ranges in
   reading order, or DOCX, TXT, Markdown and HTML at top-level headings.
   Selected parts are saved together in one ZIP. MOBI/PRC splitting is not
   supported.
 
 This first native version focuses on local conversion. DOCX conversion keeps
-paragraph text and heading levels; images, tables, and detailed formatting are
-not preserved. Splitting heading-based documents re-renders the text and
-headings, so images and other formatting are not preserved. The Flask app's
-AI-assisted operations are not included. Other conversions preserve text and
-basic Markdown headings; images, layout, formatting, and EPUB resources are
-not preserved.
+paragraph text, heading levels, simple tables, and embedded images in document
+body paragraphs. Images inside table cells, externally linked images, and
+detailed formatting are not preserved. Splitting heading-based documents
+re-renders text, headings, and tables, so images and other formatting are not
+preserved. The Flask app's AI-assisted operations are not included. Non-DOCX
+sources preserve text and basic Markdown headings but not original images,
+layout, or formatting.
 
 ## Build
 
